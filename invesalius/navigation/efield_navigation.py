@@ -75,15 +75,92 @@ class EFieldNavigation:
         self.efield_targeting_area_picker.SetTolerance(1e-3)
         self.targeting_interactor = interactor
         self.targeting_pick_observer = interactor.AddObserver("LeftButtonPressEvent", self.OnPickEfieldTargetingArea)
+        self.csv_grid_actors=[]
+        self.csv_grid_id=None
+        self.csv_grid_picker_observer=interactor.AddObserver("RightButtonPressEvent",self.OnPickCsvGrid)
         self._bind_events()
 
     def dispose(self):
+        self.ClearCsvGrid()
+        self.targeting_interactor.RemoveObserver(self.csv_grid_picker_observer)
         self.targeting_interactor.RemoveObserver(self.targeting_pick_observer)
         Publisher.unsubscribe_owner(self)
         self.StopEfieldPainting()
         self.visualizer.dispose()
 
+    def ClearCsvGrid(self):
+        for actor in self.csv_grid_actors:self.visualizer.ren.renderer.RemoveActor(actor)
+        self.csv_grid_actors=[];self.csv_grid_id=None
+        if getattr(self,"csv_grid_selection",None) is not None:
+            self.visualizer.ren.renderer.RemoveActor(self.csv_grid_selection)
+        self.csv_grid_selection=None
+        self.visualizer.Refresh()
+
+    def ShowCsvGrid(self,grid,grid_id,show_labels=True):
+        from vtkmodules.vtkCommonCore import vtkPoints
+        from vtkmodules.vtkCommonDataModel import vtkPolyData,vtkCellArray
+        from vtkmodules.vtkRenderingCore import vtkActor,vtkPolyDataMapper,vtkPointPicker,vtkBillboardTextActor3D
+        self.ClearCsvGrid()
+        points=vtkPoints();vertices=vtkCellArray();lines=vtkCellArray()
+        lookup={tuple(xy):i for i,(xy,p) in enumerate(grid)}
+        xs=sorted({x for x,y in lookup});ys=sorted({y for x,y in lookup})
+        dx=min((b-a for a,b in zip(xs,xs[1:])),default=1)
+        dy=min((b-a for a,b in zip(ys,ys[1:])),default=1)
+        for i,((x,y),point) in enumerate(grid):
+            points.InsertNextPoint(point);vertices.InsertNextCell(1);vertices.InsertCellPoint(i)
+            for neighbor in ((x+dx,y),(x,y+dy)):
+                if neighbor in lookup:
+                    lines.InsertNextCell(2);lines.InsertCellPoint(i);lines.InsertCellPoint(lookup[neighbor])
+        poly=vtkPolyData();poly.SetPoints(points);poly.SetVerts(vertices);poly.SetLines(lines)
+        mapper=vtkPolyDataMapper();mapper.SetInputData(poly)
+        mapper.SetResolveCoincidentTopologyToPolygonOffset()
+        mapper.SetRelativeCoincidentTopologyPointOffsetParameter(-10)
+        mapper.SetRelativeCoincidentTopologyLineOffsetParameters(0,-10)
+        actor=vtkActor();actor.SetMapper(mapper);actor.GetProperty().SetColor(0,1,.8)
+        actor.GetProperty().SetPointSize(9);actor.GetProperty().SetLineWidth(2)
+        self.visualizer.ren.renderer.AddActor(actor);self.csv_grid_actors.append(actor)
+        self.csv_grid_picker=vtkPointPicker();self.csv_grid_picker.SetTolerance(.015)
+        self.csv_grid_picker.PickFromListOn();self.csv_grid_picker.AddPickList(actor)
+        self.csv_grid_id=grid_id;self.csv_grid_count=len(grid)
+        self.csv_grid_points=[point for xy,point in grid]
+        if show_labels:
+            for (x,y),point in grid:
+                if x%6 or y%6:continue
+                label=vtkBillboardTextActor3D();label.SetInput(f'({x},{y})');label.SetPosition(point)
+                label.GetTextProperty().SetFontSize(14);label.GetTextProperty().SetColor(1,1,0)
+                label.PickableOff();self.visualizer.ren.renderer.AddActor(label);self.csv_grid_actors.append(label)
+        self.visualizer.Refresh()
+
+    def HighlightCsvGridPoint(self,grid_id,index):
+        if grid_id!=self.csv_grid_id or not 0<=index<self.csv_grid_count:return
+        from vtkmodules.vtkFiltersSources import vtkSphereSource
+        from vtkmodules.vtkRenderingCore import vtkActor,vtkPolyDataMapper
+        if getattr(self,"csv_grid_selection",None) is None:
+            sphere=vtkSphereSource();sphere.SetRadius(1.2)
+            sphere.SetThetaResolution(24);sphere.SetPhiResolution(24)
+            mapper=vtkPolyDataMapper();mapper.SetInputConnection(sphere.GetOutputPort())
+            actor=vtkActor();actor.SetMapper(mapper);actor.PickableOff()
+            actor.GetProperty().SetColor(1,.1,1)
+            actor.GetProperty().SetAmbient(.7);actor.GetProperty().SetDiffuse(.3)
+            self.csv_grid_selection=actor
+            self.visualizer.ren.renderer.AddActor(actor)
+        self.csv_grid_selection.SetPosition(self.csv_grid_points[index])
+        self.visualizer.Refresh()
+
+    def OnPickCsvGrid(self,obj,event):
+        if self.csv_grid_id is None:return
+        x,y=self.targeting_interactor.GetEventPosition()
+        self.csv_grid_picker.Pick(x,y,0,self.visualizer.ren.renderer)
+        index=self.csv_grid_picker.GetPointId()
+        if 0<=index<self.csv_grid_count:
+            self.HighlightCsvGridPoint(self.csv_grid_id,index)
+            Publisher.sendMessage("CSV cortex grid point picked",grid_id=self.csv_grid_id,index=index)
+
     def _bind_events(self):
+        Publisher.subscribe(self.HighlightCsvGridPoint,"Highlight CSV cortex grid point")
+        Publisher.subscribe(self.ShowCsvGrid,"Show CSV cortex grid")
+        Publisher.subscribe(self.ClearCsvGrid,"Clear CSV cortex grid")
+        Publisher.subscribe(self.ClearCsvGrid,"Close project data")
         Publisher.subscribe(self.SetTargetingDisplayMode, "Targeting Efield mode changed")
         Publisher.subscribe(self.SetEfieldAvoidanceArea, "Set Efield avoidance area")
         Publisher.subscribe(
@@ -120,6 +197,7 @@ class EFieldNavigation:
         Publisher.subscribe(self.EnableEfieldTargetingAreaSelection, "Enable Efield targeting area selection")
         Publisher.subscribe(self.ClearEfieldTargetingAreaSelection, "Clear Efield targeting area")
         Publisher.subscribe(self.SendEfieldTargetingAreaSelection, "Get Efield targeting area")
+        Publisher.subscribe(self.SendProjectedCoilRoi,"Get coil projected targeting ROI")
         Publisher.subscribe(self.SendWholeEfieldTargetingArea, "Get whole Efield targeting area")
         Publisher.subscribe(self.ShowTargetingEfieldResult, "Show targeting Efield result")
 
@@ -171,6 +249,36 @@ class EFieldNavigation:
             self.visualizer.RecolorEfieldActor()
             self.visualizer.Refresh()
         self.SendEfieldTargetingAreaSelection()
+
+    def SendProjectedCoilRoi(self,coil_position):
+        """Select mesh vertices within the Efield-tab radius of the coil projection."""
+        try:
+            from vtkmodules.vtkCommonCore import vtkPoints
+            from vtkmodules.vtkCommonTransforms import vtkTransform
+            from vtkmodules.vtkFiltersGeneral import vtkOBBTree
+            if self.efield_mesh is None:raise ValueError("Load the Efield cortex mesh first")
+            radius=float(self.efield_ROISize)
+            if not np.isfinite(radius) or radius<=0:raise ValueError("Efield ROI radius must be positive")
+            origin=np.asarray(coil_position['position'],float)*[1,-1,1]
+            transform=vtkTransform()
+            x,y,z=coil_position['orientation']
+            transform.RotateZ(z);transform.RotateY(y);transform.RotateX(x)
+            normal=np.asarray(transform.TransformVector([0,0,1]))
+            locator=vtkOBBTree();locator.SetDataSet(self.efield_mesh);locator.BuildLocator()
+            hits=[]
+            for sign in (-1,1):
+                points=vtkPoints();locator.IntersectWithLine(origin,(origin+sign*1000*normal),points,None)
+                hits.extend(np.asarray(points.GetPoint(i)) for i in range(points.GetNumberOfPoints()))
+            if not hits:raise ValueError("Selected coil normal does not intersect the cortex")
+            center=min(hits,key=lambda point:np.linalg.norm(point-origin))
+            ids=[i for i in range(self.efield_mesh.GetNumberOfPoints())
+                 if np.linalg.norm(np.asarray(self.efield_mesh.GetPoint(i))-center)<=radius]
+            if not ids:raise ValueError("No cortex vertices inside the coil-projected ROI")
+            self.efield_targeting_area_ids=set(ids)
+            self.SendEfieldTargetingAreaSelection()
+            Publisher.sendMessage("Targeting Efield display status",message=f"Coil-projected ROI: {len(ids)} vertices, radius {radius:g} mm")
+        except (ValueError,KeyError,TypeError) as exc:
+            Publisher.sendMessage("Targeting Efield display status",message=str(exc))
 
     def SendEfieldTargetingAreaSelection(self):
         Publisher.sendMessage(

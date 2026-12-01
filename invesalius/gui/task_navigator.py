@@ -3823,6 +3823,9 @@ class MarkersPanel(wx.Panel, ColumnSorterMixin):
                     "orientation": marker.brain_target_list[i]["orientation"],
                     "color": marker.brain_target_list[i]["colour"],
                     "length": marker.brain_target_list[i]["size"],
+                    "marker_uuid": marker.brain_target_list[i].get("marker_uuid"),
+                    "parent_marker_uuid": marker.marker_uuid,
+                    "brain_target_index": i,
                 }
             )
         Publisher.sendMessage("Update brain targets", brain_targets=brain_targets)

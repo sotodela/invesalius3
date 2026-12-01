@@ -75,6 +75,7 @@ class Marker:
     z_rotation: float = 0.0
     z_offset: float = 0.0
     visualization: dict = dataclasses.field(default_factory=dict)
+    efield_targeting: dict = dataclasses.field(default_factory=dict)
     marker_uuid: str = ""
     # #TODO: add a reference to original coil marker to relate it to MEP
     # in micro Volts (but scale in milli Volts for display)
@@ -172,6 +173,7 @@ class Marker:
                 field.name != "version"
                 and field.name != "marker_uuid"
                 and field.name != "visualization"
+                and field.name != "efield_targeting"
             )
         ]
         res.extend(["x_world", "y_world", "z_world", "alpha_world", "beta_world", "gamma_world"])
@@ -186,6 +188,7 @@ class Marker:
                 field.name == "version"
                 or field.name == "marker_uuid"
                 or field.name == "visualization"
+                or field.name == "efield_targeting"
             ):
                 continue
 
@@ -244,6 +247,7 @@ class Marker:
             "marker_type": self.marker_type.value,
             "session_id": self.session_id,
             "mep_value": self.mep_value,
+            "efield_targeting": copy.deepcopy(self.efield_targeting),
             "marker_uuid": self.marker_uuid,
             "timestamp": self.timestamp,
             "x_mtms": self.x_mtms,
@@ -271,6 +275,7 @@ class Marker:
             "z_offset": self.z_offset,
             "mep_value": self.mep_value,
             "brain_target_list": self.brain_target_list,
+            "efield_targeting": copy.deepcopy(self.efield_targeting),
             "marker_uuid": self.marker_uuid,
             "timestamp": self.timestamp,
         }
@@ -340,6 +345,7 @@ class Marker:
         self.brain_target_list = brain_target_list
         self.marker_uuid = marker_uuid
         self.timestamp = timestamp
+        self.efield_targeting = copy.deepcopy(d.get("efield_targeting", {}))
 
         return self
 

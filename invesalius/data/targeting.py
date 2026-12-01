@@ -3,6 +3,8 @@
 import numpy as np
 from vtkmodules.vtkCommonDataModel import vtkPointLocator
 
+SUPPORTED_OPTIMIZERS = ("localization", "least_squares", "device_least_squares", "relative_max", "relative_wcog")
+
 
 def map_targets_to_mesh(targets, mesh, roi_ids):
     """Return copied targets with global mesh point IDs, preserving ROI order.
@@ -199,16 +201,17 @@ def prepare_optimizer_geometry(targets, mesh, roi_ids, avoidance, optimizer, coi
     from invesalius.data.surface_brush import SurfaceDistanceBrush
     method = optimizer.get("method", "least_squares")
     radius = float(optimizer.get("radius_mm", 5.0))
-    if method not in ("localization", "least_squares"):
+    if method not in SUPPORTED_OPTIMIZERS:
         raise ValueError("Unknown targeting optimizer")
     if not np.isfinite(radius) or radius < 0:
         raise ValueError("Localization tolerance must be finite and nonnegative")
-    if method == "localization" or optimizer.get("compare", False):
+    if method in ("localization", "device_least_squares", "relative_max", "relative_wcog") or optimizer.get("compare", False):
         if mesh is None:
             raise ValueError("Load the E-field cortex mesh first")
         if len(coil_positions) != 1:
             raise ValueError("Localization requires one fixed coil position; select one coil marker")
-        roi_ids = list(range(mesh.GetNumberOfPoints()))
+        # Preserve explicit ROI selections; legacy callers with no ROI use the mesh.
+        if not roi_ids:roi_ids = list(range(mesh.GetNumberOfPoints()))
     mapped = map_targets_to_mesh(targets, mesh, roi_ids)
     mapped, roi_ids = resolve_target_avoidance(mapped, avoidance, roi_ids, mesh.GetNumberOfPoints())
     brush = SurfaceDistanceBrush(mesh)
@@ -227,3 +230,48 @@ def capture_field_export_geometry(mesh):
         offsets.append(len(face_ids))
     return {"mesh_points_mm":[list(mesh.GetPoint(i)) for i in range(mesh.GetNumberOfPoints())],
             "mesh_face_offsets":offsets,"mesh_face_point_ids":face_ids}
+
+
+def live_targeting_currents(area, weights):
+    """Signed model A/s for one pose; simultaneous multiple poses are not live."""
+    basis = np.asarray(area.get("dIperdt", []), dtype=float)
+    weights = np.asarray(weights, dtype=float)
+    entries = area.get("efields", [])
+    if basis.shape != (5,) or weights.shape != (len(entries),) or not entries:
+        raise ValueError("Live targeting requires five channel fields at one coil pose")
+    if not np.all(np.isfinite(basis)) or not np.all(np.isfinite(weights)):
+        raise ValueError("Targeting currents and weights must be finite")
+    poses = {entry["coil_position_index"] for entry in entries}
+    channels = [int(entry["channel_index"]) for entry in entries]
+    if len(poses) != 1 or sorted(channels) != list(range(5)):
+        raise ValueError("Live targeting requires exactly one coil pose and one field per channel")
+    currents = np.empty(5)
+    for channel, weight in zip(channels, weights):
+        currents[channel] = basis[channel] * weight
+    if not np.all(np.isfinite(currents)):
+        raise ValueError("Computed model currents must be finite")
+    return currents.tolist()
+
+
+def calculate_direction_basis(api, point_count, position, orientation, rotation, restore_currents):
+    """Read all unit-channel Efields, then restore numerical current settings."""
+    restore=np.asarray(restore_currents,dtype=float)
+    if restore.shape!=(5,) or not np.all(np.isfinite(restore)):
+        raise ValueError("Known previous currents for all five model channels are required")
+    if not isinstance(point_count,int) or point_count<=0:
+        raise ValueError("Load the Efield cortex mesh first")
+    for value,size in ((position,3),(orientation,3),(rotation,9)):
+        array=np.asarray(value,dtype=float)
+        if array.shape!=(size,) or not np.all(np.isfinite(array)):
+            raise ValueError("A finite coil pose is required")
+    ids=list(range(point_count))
+    try:
+        if not api.set_dIperdt(dIperdt=[1.]*5):
+            raise ValueError("Efield service rejected unit channel currents")
+        response=api.update_efield_vectorROI(position=list(position),orientation=list(orientation),
+                                            T_rot=list(rotation),id_list=ids)
+        fields=extract_targeting_roi_fields(response,ids,point_count,5)
+    finally:
+        if not api.set_dIperdt(dIperdt=restore.tolist()):
+            raise ValueError("Could not restore the previous numerical Efield currents")
+    return fields

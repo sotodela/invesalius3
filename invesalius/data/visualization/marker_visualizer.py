@@ -110,6 +110,10 @@ class MarkerVisualizer:
 
         # The currently highlighted marker object.
         self.highlighted_marker = None
+        self._optimization_target = None
+        self._optimization_tint = None
+        self._optimization_fallback = None
+        self._brain_target_descriptors = []
 
         # The actor representing the projection line of the coil target to the brain surface.
         self.projection_line_actor = None
@@ -133,6 +137,7 @@ class MarkerVisualizer:
         self.__bind_events()
 
     def __bind_events(self):
+        Publisher.subscribe(self.SetCsvCoilAimHidden,"Set CSV coil aim hidden")
         Publisher.subscribe(self.AddMarker, "Add marker")
         Publisher.subscribe(self.UpdateMarker, "Update marker")
         Publisher.subscribe(self.HideMarkers, "Hide markers")
@@ -141,6 +146,7 @@ class MarkerVisualizer:
         Publisher.subscribe(self.DeleteMarker, "Delete marker")
         Publisher.subscribe(self.SetCameraToFocusOnMarker, "Set camera to focus on marker")
         Publisher.subscribe(self.HighlightMarker, "Highlight marker")
+        Publisher.subscribe(self.HighlightOptimizationTarget, "Highlight optimization target")
         Publisher.subscribe(self.UnhighlightMarker, "Unhighlight marker")
         Publisher.subscribe(self.SetNewColor, "Set new color")
         Publisher.subscribe(self.SetTargetTransparency, "Set target transparency")
@@ -152,6 +158,7 @@ class MarkerVisualizer:
         )
 
     def dispose(self):
+        self.HighlightOptimizationTarget(None)
         Publisher.unsubscribe_owner(self)
 
     def UpdateNavigationStatus(self, nav_status, vis_status):
@@ -181,6 +188,9 @@ class MarkerVisualizer:
 
         # Store the new vector field assembly.
         self.vector_field_assembly = new_vector_field_assembly
+        self._brain_target_descriptors = list(brain_targets)
+        if getattr(self, "_optimization_target", None) is not None:
+            self.HighlightOptimizationTarget(self._optimization_target)
 
         # If not navigating, render the scene.
         if not self.is_navigating:
@@ -291,6 +301,8 @@ class MarkerVisualizer:
 
         if highlighted:
             self.HighlightMarker(marker)
+        if getattr(self, "_optimization_target", None) is not None:
+            self.HighlightOptimizationTarget(self._optimization_target)
 
         if not self.is_navigating:
             self.interactor.Render()
@@ -339,6 +351,14 @@ class MarkerVisualizer:
             self.interactor.Render()
 
     def DeleteMarker(self, marker):
+        selected = getattr(self, "_optimization_target", None)
+        if selected:
+            uuid = marker.marker_uuid
+            matches = (uuid and uuid in (selected.get("marker_uuid"), selected.get("parent_marker_uuid")))
+            if not uuid:
+                matches = marker.marker_id in (selected.get("marker_id"), selected.get("parent_marker_id"))
+            if matches:
+                self.HighlightOptimizationTarget(None)
         actor = marker.visualization.get("actor")
         self.renderer.RemoveActor(actor)
         if not self.is_navigating:
@@ -350,6 +370,25 @@ class MarkerVisualizer:
 
         if not self.is_navigating:
             self.interactor.Render()
+
+    def SetCsvCoilAimHidden(self,hidden=False,owner="csv_grid"):
+        owners=getattr(self,"_aim_hide_owners",set())
+        if hidden:owners.add(owner)
+        else:owners.discard(owner)
+        self._aim_hide_owners=owners
+        hidden=bool(owners)
+        previous=getattr(self,"_csv_hidden_aim",None)
+        if previous is not None:
+            actor,visibility=previous
+            actor.SetVisibility(visibility)
+            self._csv_hidden_aim=None
+        if hidden:
+            marker=getattr(self,"target_marker",None)
+            actor=marker.visualization.get("actor") if marker is not None else None
+            if actor is not None:
+                self._csv_hidden_aim=(actor,actor.GetVisibility())
+                actor.VisibilityOff()
+        self.interactor.Render()
 
     def SetTarget(self, marker):
         """
@@ -520,6 +559,66 @@ class MarkerVisualizer:
                 self.renderer.ResetCameraClippingRange()
                 self.renderer.Render()
                 self.interactor.GetRenderWindow().Render()
+
+    def _optimization_markers(self):
+        from invesalius.navigation.markers import MarkersControl
+        return MarkersControl().list
+
+    def HighlightOptimizationTarget(self, target=None):
+        """Tint the existing target arrow; never edit saved marker colour/scale."""
+        previous = getattr(self, "_optimization_tint", None)
+        if previous is not None:
+            actor, colour, visible = previous
+            actor.GetProperty().SetColor(colour)
+            actor.SetVisibility(visible)
+        fallback = getattr(self, "_optimization_fallback", None)
+        if fallback is not None:
+            self.renderer.RemoveActor(fallback)
+        self._optimization_tint = None
+        self._optimization_fallback = None
+        self._optimization_target = target
+        if target is not None:
+            markers = self._optimization_markers()
+            nested = target.get("source") == "brain_target_list" or target.get("parent_marker_uuid") is not None or target.get("parent_marker_id") is not None
+            uuid = target.get("parent_marker_uuid" if nested else "marker_uuid")
+            marker_id = target.get("parent_marker_id" if nested else "marker_id")
+            marker = next((m for m in markers if (uuid and m.marker_uuid == uuid) or
+                           (not uuid and marker_id is not None and m.marker_id == marker_id)), None)
+            actor = None
+            child = None
+            if marker is not None and not nested:
+                actor = marker.visualization.get("actor")
+            elif marker is not None:
+                child_uuid = target.get("marker_uuid")
+                index = target.get("brain_target_index")
+                if child_uuid:
+                    child = next((c for c in marker.brain_target_list if c.get("marker_uuid") == child_uuid), None)
+                elif isinstance(index, int) and 0 <= index < len(marker.brain_target_list):
+                    child = marker.brain_target_list[index]
+                if child is not None and self.vector_field_assembly.GetVisibility():
+                    parts = self.vector_field_assembly.GetParts()
+                    for i, descriptor in enumerate(getattr(self, "_brain_target_descriptors", [])):
+                        parent_matches = descriptor.get("parent_marker_uuid") == marker.marker_uuid
+                        child_matches = (child_uuid and descriptor.get("marker_uuid") == child_uuid) or (
+                            not child_uuid and descriptor.get("brain_target_index") == index)
+                        if parent_matches and child_matches and i < parts.GetNumberOfItems():
+                            actor = parts.GetItemAsObject(i)
+                            break
+            if actor is not None:
+                self._optimization_tint = (actor, tuple(actor.GetProperty().GetColor()), actor.GetVisibility())
+                actor.GetProperty().SetColor(.1, 1., .25)
+                actor.SetVisibility(True)
+            elif child is not None:
+                # A child target may belong to a parent whose list is not displayed.
+                # Use exactly its usual marker geometry and size, without a sphere.
+                position = list(child["position"]); position[1] = -position[1]
+                actor = self.actor_factory.CreateArrowUsingDirection(position=position,
+                    orientation=child["orientation"], colour=(.1, 1., .25), length_multiplier=child.get("size", 1.))
+                actor.PickableOff()
+                self.renderer.AddActor(actor)
+                self._optimization_fallback = actor
+        if previous is not None or fallback is not None or target is not None:
+            self.interactor.Render()
 
     def HighlightMarker(self, marker, render=True):
         # Unpack relevant fields from the marker.
