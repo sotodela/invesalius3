@@ -584,7 +584,7 @@ class NavigationTab(wx.Panel):
         self.sleep_coord = ctrl.GetValue()
         Publisher.sendMessage("Update coord sleep", data=self.sleep_coord)
 
-        self.session.SetConfig("sleep_coord", self.sleep_nav)
+        self.session.SetConfig("sleep_coord", self.sleep_coord)
 
     def LoadConfig(self):
         sleep_nav = self.session.GetConfig("sleep_nav")
@@ -1608,12 +1608,13 @@ class ObjectTab(wx.Panel):
         # Also used to edit coil registrations by overwriting to the same name
         if self.tracker.IsTrackerInitialized():
             dialog = dlg.ObjectCalibrationDialog(
+                wx.GetTopLevelParent(self),
                 self.tracker,
                 self.navigation.n_coils,
                 self.pedal_connector,
             )
             try:
-                if dialog.ShowModal() == wx.ID_OK:
+                if dialog.InitializeObject() and dialog.ShowModal() == wx.ID_OK:
                     (coil_name, coil_path, obj_fiducials, obj_orients, obj_id, tracker_id) = (
                         dialog.GetValue()
                     )
@@ -1621,7 +1622,7 @@ class ObjectTab(wx.Panel):
                     if coil_name in self.coil_registrations and coil_name != "default_coil":
                         # Warn that we are overwriting an old registration
                         dialog = wx.TextEntryDialog(
-                            None,
+                            self,
                             _(
                                 "A registration with this name already exists. Enter a new name or overwrite an old coil registration"
                             ),
@@ -2031,6 +2032,12 @@ class RobotSetupPanel(wx.Panel):
         Publisher.subscribe(
             self.OnSetRobotTransformationMatrix, "Robot transformation matrix seted"
         )
+        # External controller (attached via --remote-host): allow it to
+        # trigger the robot reconnection routine.
+        import invesalius.session as ses
+
+        if ses.Session().GetConfig("external_controller"):
+            Publisher.subscribe(self.OnRobotConnect, "Robot Recovery: Restart Robot Connection")
 
     def HideParent(self):  # hide preferences dialog box
         self.GetGrandParent().GetGrandParent().Hide()
@@ -2119,7 +2126,7 @@ class RobotSetupPanel(wx.Panel):
 
             confirm_dlg.Destroy()
 
-    def OnRobotConnect(self, evt):
+    def OnRobotConnect(self, evt=None):
         robot_ip = self.robot.robot_ip
         if robot_ip is not None and self.verifyFormatIP(robot_ip):
             self.status_text.SetLabelText(_("Trying to connect to robot..."))
@@ -2398,10 +2405,6 @@ class TrackerTab(wx.Panel):
         Publisher.sendMessage("Coil selection done", done=False)
 
     def OnChooseTracker(self, evt, ctrl):
-        if sys.platform == "darwin":
-            wx.CallAfter(self.GetParent().Hide)
-        else:
-            self.HideParent()
         Publisher.sendMessage("Begin busy cursor")
         Publisher.sendMessage("Update status text in GUI", label=_("Configuring tracker ..."))
         if hasattr(evt, "GetSelection"):
@@ -2421,10 +2424,6 @@ class TrackerTab(wx.Panel):
         Publisher.sendMessage("Coil selection done", done=False)
         ctrl.SetSelection(self.tracker.tracker_id)
         Publisher.sendMessage("End busy cursor")
-        if sys.platform == "darwin":
-            wx.CallAfter(self.GetParent().Show)
-        else:
-            self.ShowParent()
 
     def OnChooseReferenceMode(self, evt, ctrl):
         Navigation(None, None).SetReferenceMode(evt.GetSelection())

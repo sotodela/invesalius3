@@ -24,6 +24,7 @@ import invesalius.gui.task_exporter as exporter
 import invesalius.gui.task_fmrisupport as fmrisupport
 import invesalius.gui.task_importer as importer
 import invesalius.gui.task_slice as slice_
+import invesalius.gui.task_source_reconstruction as source_reconstruction
 import invesalius.gui.task_surface as surface
 import invesalius.gui.task_tractography as tractography
 from invesalius.i18n import tr as _
@@ -130,7 +131,6 @@ class InnerTaskPanel(wx.Panel):
         main_sizer = wx.BoxSizer(wx.VERTICAL)
         main_sizer.Add(txt_sizer, 0, wx.GROW | wx.EXPAND | wx.LEFT | wx.RIGHT, 5)
         main_sizer.Add(fold_panel, 1, wx.GROW | wx.EXPAND | wx.LEFT | wx.RIGHT, 5)
-        main_sizer.AddSpacer(5)
         main_sizer.Fit(self)
 
         self.SetSizerAndFit(main_sizer)
@@ -182,6 +182,7 @@ class InnerFoldPanel(wx.Panel):
             (_("Export data"), exporter.TaskPanel),
             (_("Tractography"), tractography.TaskPanel),
             (_("E-Field"), efield.TaskPanel),
+            (_("EEG/MEG source reconstruction"), source_reconstruction.TaskPanel),
             (_("fMRI support"), fmrisupport.TaskPanel),
             # (_("MEP mapping"), mepmapping.TaskPanel), # TODO: Add marker file import and export colored stl
         ]

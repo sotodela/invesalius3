@@ -249,12 +249,18 @@ class SurfaceManager:
     def __init__(self):
         self.actors_dict = {}
         self.map_visualizers = {}
-        from invesalius.data.visualization.surface_painting import SurfacePainting
+        from invesalius.data.visualization.surface_painting_visualizer import SurfacePainting
 
         self.painting = SurfacePainting()
         self.last_surface_index = 0
         self.convert_to_inv = None
         self.__bind_events()
+
+        from invesalius.data.visualization.source_reconstruction_visualizer import (
+            SourceReconstructionMode,
+        )
+
+        self.source_reconstruction = SourceReconstructionMode(self)
 
         self._default_parameters = {
             "algorithm": "Default",
@@ -1101,6 +1107,7 @@ class SurfaceManager:
         self.CloseProject()
 
     def CloseProject(self):
+        self.source_reconstruction.clear()
         for surface in list(self.map_visualizers):
             self.RemoveSurfacePresentation(surface)
         for index in self.actors_dict:
@@ -1125,6 +1132,14 @@ class SurfaceManager:
         Publisher.sendMessage("Update surface info in GUI", surface=surface)
 
     def OnLoadSurfaceDict(self, surface_dict):
+        # Reloaded surfaces may reuse indexes while their old maps remain in the scene.
+        for surface in list(self.map_visualizers):
+            if surface not in surface_dict.values():
+                Publisher.sendMessage("Discard surface painting", surface=surface)
+                actor = self.actors_dict.pop(surface.index, None)
+                if actor is not None:
+                    Publisher.sendMessage("Remove surface actor from viewer", actor=actor)
+
         removed_indexes = self.actors_dict.keys() - surface_dict.keys()
         for index in removed_indexes:
             actor = self.actors_dict.pop(index)
@@ -1882,11 +1897,14 @@ class SurfaceManager:
             # If export was flagged successful, shows success message and resets the flag
             if getattr(self, "export_successful", False):
                 self.export_successful = False
-                wx.MessageBox(
-                    _("Export completed successfully."),
-                    _("Export success"),
-                    wx.OK | wx.ICON_INFORMATION,
-                )
+                if wx.GetApp() is None:
+                    print("Export completed successfully.")
+                else:
+                    wx.MessageBox(
+                        _("Export completed successfully."),
+                        _("Export success"),
+                        wx.OK | wx.ICON_INFORMATION,
+                    )
 
             try:
                 if os.path.exists(temp_file):
@@ -1966,23 +1984,27 @@ class SurfaceManager:
             raise ValueError("Polydata has zero points.")
 
         # Initializing progress dialog
-        progress = wx.ProgressDialog(
-            "Exporting File",
-            "Preparing export...",
-            maximum=100,
-            parent=None,
-            style=wx.PD_APP_MODAL | wx.PD_AUTO_HIDE | wx.PD_CAN_ABORT | wx.PD_ELAPSED_TIME,
-        )
-        progress_destroyed = False
+        use_gui = wx.GetApp() is not None
+        if use_gui:
+            progress = wx.ProgressDialog(
+                "Exporting File",
+                "Preparing export...",
+                maximum=100,
+                parent=None,
+                style=wx.PD_APP_MODAL | wx.PD_AUTO_HIDE | wx.PD_CAN_ABORT | wx.PD_ELAPSED_TIME,
+            )
+            progress_destroyed = False
 
         try:
             if convert_to_world:
                 polydata = self.ConvertPolydataToInv(polydata, inverse=True)
-                keep_going, _ = progress.Update(10, "Converting coordinates...")
-                if not keep_going:
-                    progress.Destroy()
-                    return
-                wx.Yield()
+
+                if use_gui:
+                    keep_going, _ = progress.Update(10, "Converting coordinates...")
+                    if not keep_going:
+                        progress.Destroy()
+                        return
+                    wx.Yield()
 
             # Having a polydata that represents all surfaces
             # selected, we write it, according to filetype
@@ -2018,11 +2040,12 @@ class SurfaceManager:
 
             elif filetype == const.FILETYPE_3MF:
                 if not _has_lib3mf:
-                    progress.Destroy()
-                    wx.MessageBox(
-                        "Lib3MF library not available. Cannot export 3MF files.", "Export error"
-                    )
-                    return
+                    if use_gui:
+                        progress.Destroy()
+                        wx.MessageBox(
+                            "Lib3MF library not available. Cannot export 3MF files.", "Export error"
+                        )
+                        return
 
                 # Progress throttle class to reduce GUI overhead
                 import time
@@ -2047,11 +2070,12 @@ class SurfaceManager:
                     model = wrapper.CreateModel()
                     model.SetUnit(lib3mf.ModelUnit.MilliMeter)
 
-                    keep_going, skip = progress.Update(20, "Preparing 3MF export...")
-                    if not keep_going:
-                        progress.Destroy()
-                        return
-                    wx.Yield()
+                    if use_gui:
+                        keep_going, skip = progress.Update(20, "Preparing 3MF export...")
+                        if not keep_going:
+                            progress.Destroy()
+                            return
+                        wx.Yield()
 
                     visible_surfaces = [
                         (
@@ -2063,9 +2087,10 @@ class SurfaceManager:
                         for surface in surfaces
                     ]
 
-                    if not visible_surfaces:
-                        progress.Destroy()
-                        return
+                    if use_gui:
+                        if not visible_surfaces:
+                            progress.Destroy()
+                            return
 
                     # Deduplicate surface names
                     # First pass: normalize empty/None names to Surface_N
@@ -2092,12 +2117,16 @@ class SurfaceManager:
                         surf_opacity,
                     ) in enumerate(visible_surfaces):
                         percent_start = 20 + (surf_idx * 60 // num_surfaces)
-                        keep_going, skip = progress.Update(
-                            percent_start, f"Processing surface {surf_idx + 1}/{num_surfaces}..."
-                        )
-                        if not keep_going:
-                            progress.Destroy()
-                            return
+
+                        if use_gui:
+                            keep_going, skip = progress.Update(
+                                percent_start,
+                                f"Processing surface {surf_idx + 1}/{num_surfaces}...",
+                            )
+                            if not keep_going:
+                                progress.Destroy()
+                                return
+
                         throttle.maybe_yield()
 
                         if convert_to_world:
@@ -2149,27 +2178,35 @@ class SurfaceManager:
 
                         model.AddBuildItem(mesh_object, wrapper.GetIdentityTransform())
 
-                    keep_going, skip = progress.Update(85, "Writing 3MF file...")
-                    if not keep_going:
-                        progress.Destroy()
-                        return
-                    wx.Yield()
+                    if use_gui:
+                        keep_going, skip = progress.Update(85, "Writing 3MF file...")
+                        if not keep_going:
+                            progress.Destroy()
+                            return
+                        wx.Yield()
 
                     writer_3mf = model.QueryWriter("3mf")
                     writer_3mf.WriteToFile(filename)
 
-                    progress.Update(100, "Export complete.")
+                    if use_gui:
+                        progress.Update(100, "Export complete.")
+
                     self.export_successful = True
-                    wx.Yield()
+
+                    if use_gui:
+                        wx.Yield()
+
                     return
 
                 except Exception as e:
-                    progress.Destroy()
-                    wx.MessageBox(f"Failed to export 3MF file: {str(e)}", "Export error")
+                    if use_gui:
+                        progress.Destroy()
+                        wx.MessageBox(f"Failed to export 3MF file: {str(e)}", "Export error")
                     return
 
             else:
-                progress.Destroy()
+                if use_gui:
+                    progress.Destroy()
                 raise ValueError(f"Unsupported filetype: {filetype}")
 
             if filetype in (const.FILETYPE_STL, const.FILETYPE_STL_ASCII, const.FILETYPE_PLY):
@@ -2193,23 +2230,28 @@ class SurfaceManager:
 
             for i in range(num_updates):
                 percent = int(i * 90 / num_updates)
-                keep_going, _ = progress.Update(10 + percent, f"Exporting file: {percent}%")
-                if not keep_going:
-                    progress.Destroy()
-                    return
-                if i < num_updates - 1:
-                    wx.MilliSleep(50)
-                wx.Yield()
+                if use_gui:
+                    keep_going, _ = progress.Update(10 + percent, f"Exporting file: {percent}%")
+                    if not keep_going:
+                        progress.Destroy()
+                        return
+                    if i < num_updates - 1:
+                        wx.MilliSleep(50)
+                    wx.Yield()
 
             writer.Write()
-            progress.Update(100, "Export complete.")
+            if use_gui:
+                progress.Update(100, "Export complete.")
             self.export_successful = True
-            wx.Yield()
+
+            if use_gui:
+                wx.Yield()
 
         finally:
-            if progress and not progress_destroyed:
-                try:
-                    progress.Destroy()
-                    progress_destroyed = True
-                except Exception as e:
-                    print(f"Could not destroy progress dialog: {e}")
+            if use_gui:
+                if progress and not progress_destroyed:
+                    try:
+                        progress.Destroy()
+                        progress_destroyed = True
+                    except Exception as e:
+                        print(f"Could not destroy progress dialog: {e}")

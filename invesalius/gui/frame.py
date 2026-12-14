@@ -177,6 +177,8 @@ class Frame(wx.Frame):
         Bind normal events from wx (except pubsub related).
         """
         self.Bind(wx.EVT_SIZE, self.OnSize)
+        self.Bind(wx.EVT_DPI_CHANGED, self.OnDisplayMetricsChanged)
+        self.Bind(wx.EVT_DISPLAY_CHANGED, self.OnDisplayMetricsChanged)
         self.Bind(wx.EVT_IDLE, self.OnIdle)
 
         # Bind all menu events to the OnMenuClick handler
@@ -298,8 +300,8 @@ class Frame(wx.Frame):
             .Name("Tasks")
             .CaptionVisible(False)
             .Left()
-            .BestSize((385, -1))
-            .MinSize((385, -1))
+            .BestSize(task_panel.GetMinSize())
+            .MinSize(task_panel.GetMinSize())
             .CloseButton(False)
             .Layer(0),
         )
@@ -944,8 +946,24 @@ class Frame(wx.Frame):
         Publisher.sendMessage(
             "Set navigation mode", status=status, markers=markers, main_coil=main_coil
         )
+        task_pane = self.aui_manager.GetPane("Tasks")
+        task_pane.MinSize(task_pane.window.GetMinSize())
+        self.aui_manager.Update()
         if not status:
             Publisher.sendMessage("Remove sensors ID")
+
+    def OnDisplayMetricsChanged(self, evt):
+        evt.Skip()
+        wx.CallAfter(self.UpdateDisplayMetrics)
+
+    def UpdateDisplayMetrics(self):
+        if not self:
+            return
+        Publisher.sendMessage("Resize navigation panel")
+        task_pane = self.aui_manager.GetPane("Tasks")
+        task_pane.window.UpdateMinimumWidth()
+        task_pane.MinSize(task_pane.window.GetMinSize())
+        self.aui_manager.Update()
 
     def OnSize(self, evt):
         """
@@ -1058,7 +1076,7 @@ class Frame(wx.Frame):
 
     def ShowImportOtherFiles(self, id_file):
         """
-        Show import Analyze, NiFTI1 or PAR/REC dialog.
+        Show import Analyze, NIfTI, MGH/MGZ or PAR/REC dialog.
         """
         Publisher.sendMessage("Show import other files dialog", id_type=id_file)
 
@@ -1518,7 +1536,7 @@ class MenuBar(wx.MenuBar):
         # Import Others Files
         others_file_menu = wx.Menu()
         others_file_menu.Append(const.ID_ANALYZE_IMPORT, _("Analyze 7.5"))
-        others_file_menu.Append(const.ID_NIFTI_IMPORT, _("NIfTI 1"))
+        others_file_menu.Append(const.ID_NIFTI_IMPORT, _("NIfTI / MGH / MGZ"))
         others_file_menu.Append(const.ID_PARREC_IMPORT, _("PAR/REC"))
         others_file_menu.Append(const.ID_TIFF_JPG_PNG, _("TIFF,BMP,JPG or PNG (micro-CT)"))
 
@@ -1979,6 +1997,8 @@ class StatusBar(wx.StatusBar):
         Set text progress label.
         """
         self.SetStatusText(label, 0)
+        # Paint the status before a blocking operation without dispatching other events.
+        self.Update()
 
     def _SetImageInfo(self, info):
         """

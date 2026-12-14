@@ -61,7 +61,7 @@ import invesalius.session as ses
 from invesalius import inv_paths, utils
 from invesalius.data.markers.marker import Marker, MarkerType
 from invesalius.data.markers.surface_geometry import SurfaceGeometry
-from invesalius.data.visualization.surface_painting import SurfacePainting
+from invesalius.data.visualization.surface_painting_visualizer import SurfacePainting
 from invesalius.gui import deep_learning_seg_dialog
 from invesalius.gui.widgets.fiducial_buttons import OrderedFiducialButtons
 from invesalius.i18n import tr as _
@@ -97,13 +97,10 @@ class TaskPanel(wx.Panel):
 class InnerTaskPanel(wx.Panel):
     def __init__(self, parent):
         wx.Panel.__init__(self, parent)
-        default_colour = self.GetBackgroundColour()
-        background_colour = wx.Colour(255, 255, 255)
-        self.SetBackgroundColour(background_colour)
+        self.SetBackgroundColour(parent.GetBackgroundColour())
 
         # Fold panel which contains navigation configurations
         fold_panel = FoldPanel(self)
-        fold_panel.SetBackgroundColour(default_colour)
 
         # Add line sizer into main sizer
         main_sizer = wx.BoxSizer(wx.VERTICAL)
@@ -136,23 +133,13 @@ class FoldPanel(wx.Panel):
 class InnerFoldPanel(wx.Panel):
     def __init__(self, parent):
         wx.Panel.__init__(self, parent)
-        try:
-            default_colour = wx.SystemSettings.GetColour(wx.SYS_COLOUR_MENUBAR)
-        except AttributeError:
-            default_colour = wx.SystemSettings_GetColour(wx.SYS_COLOUR_MENUBAR)
+        default_colour = parent.GetBackgroundColour()
         self.SetBackgroundColour(default_colour)
 
         self.__bind_events()
-        # Fold panel and its style settings
-        # FIXME: If we dont insert a value in size or if we set wx.DefaultSize,
-        # the fold_panel doesnt show. This means that, for some reason, Sizer
-        # is not working properly in this panel. It might be on some child or
-        # parent panel. Perhaps we need to insert the item into the sizer also...
-        # Study this.
+        # FoldPanelBar needs an initial size; its contents determine the height.
 
-        fold_panel = fpb.FoldPanelBar(
-            self, -1, wx.DefaultPosition, (10, 800), 0, fpb.FPB_SINGLE_FOLD
-        )
+        fold_panel = fpb.FoldPanelBar(self, -1, wx.DefaultPosition, (10, 1), 0, fpb.FPB_SINGLE_FOLD)
         gbs = wx.GridBagSizer(5, 5)
         gbs.AddGrowableCol(0, 1)
         self.gbs = gbs
@@ -293,6 +280,7 @@ class InnerFoldPanel(wx.Panel):
     def CollapseNavigation(self, done):
         if not done:  # Coil selection is no longer complete, so hide navigation panel
             self.fold_panel.Collapse(self.nav_panel)
+            Publisher.sendMessage("Update navigation panel")
 
     def OnFoldPressCaption(self, evt):
         id = evt.GetTag().GetId()
@@ -302,6 +290,7 @@ class InnerFoldPanel(wx.Panel):
             self.fold_panel.Expand(evt.GetTag())
         else:
             self.fold_panel.Collapse(evt.GetTag())
+        Publisher.sendMessage("Update navigation panel")
 
     def ResizeFPB(self):
         sizeNeeded = self.fold_panel.GetPanelsLength(0, 0)[2]
@@ -317,16 +306,16 @@ class InnerFoldPanel(wx.Panel):
 
     def OpenNavigation(self):
         self.fold_panel.Expand(self.fold_panel.GetFoldPanel(1))
+        Publisher.sendMessage("Update navigation panel")
 
 
 class CoregistrationPanel(wx.Panel):
     def __init__(self, parent, nav_hub):
         wx.Panel.__init__(self, parent)
-        # Changed from default color for OSX
-        background_colour = (255, 255, 255)
-        self.SetBackgroundColour(background_colour)
+        self.SetBackgroundColour(parent.GetBackgroundColour())
 
-        book = wx.Notebook(self, -1, style=wx.BK_DEFAULT)
+        style = wx.NB_MULTILINE if sys.platform == "win32" else wx.BK_DEFAULT
+        book = wx.Notebook(self, -1, style=style)
         book.Bind(wx.EVT_BOOKCTRL_PAGE_CHANGING, self.OnPageChanging)
         book.Bind(wx.EVT_BOOKCTRL_PAGE_CHANGED, self.OnPageChanged)
         if sys.platform != "win32":
@@ -359,7 +348,30 @@ class CoregistrationPanel(wx.Panel):
 
         book.Refresh()
         self.book = book
+        if sys.platform == "win32":
+            book.Bind(wx.EVT_SIZE, self.OnNotebookSize)
         self.__bind_events()
+
+    def OnNotebookSize(self, evt):
+        evt.Skip()
+        # Measure the height after the native control has wrapped its tabs.
+        wx.CallAfter(self.ResizeNotebook)
+
+    def ResizeNotebook(self):
+        if not self:
+            return
+        self.book.InvalidateBestSize()
+        height = self.book.GetBestSize().height
+        min_size = self.GetMinSize()
+        if height == min_size.height:
+            return
+        self.SetMinSize((min_size.width, height))
+        self.SetSize((-1, height))
+        item = self.GetParent()
+        item.InvalidateBestSize()
+        item.ResizePanel()
+        item.GetGrandParent().RefreshPanelsFrom(item)
+        Publisher.sendMessage("Update navigation panel")
 
     def __bind_events(self):
         Publisher.subscribe(self._FoldImports, "Move to imports page")
@@ -643,6 +655,7 @@ class ImportsPage(wx.Panel):
 class HeadPage(wx.Panel):
     def __init__(self, parent, nav_hub):
         wx.Panel.__init__(self, parent)
+        self.SetBackgroundColour(wx.WHITE)
         self.peeling = SurfacePainting().peeling
 
         # Create sizers
@@ -1078,6 +1091,7 @@ class HeadPage(wx.Panel):
 class ImagePage(wx.Panel):
     def __init__(self, parent, nav_hub):
         wx.Panel.__init__(self, parent)
+        self.SetBackgroundColour(wx.WHITE)
 
         self.image = nav_hub.image
         self.btns_set_fiducial = [None, None, None]
@@ -1291,6 +1305,7 @@ class ImagePage(wx.Panel):
 class TrackerPage(wx.Panel):
     def __init__(self, parent, nav_hub):
         wx.Panel.__init__(self, parent)
+        self.SetBackgroundColour(wx.WHITE)
 
         self.icp = nav_hub.icp
         self.tracker = nav_hub.tracker
@@ -1581,6 +1596,7 @@ class TrackerPage(wx.Panel):
 class RefinePage(wx.Panel):
     def __init__(self, parent, nav_hub):
         wx.Panel.__init__(self, parent)
+        self.SetBackgroundColour(wx.WHITE)
         self.icp = nav_hub.icp
         self.tracker = nav_hub.tracker
         self.image = nav_hub.image
@@ -1735,6 +1751,7 @@ class RefinePage(wx.Panel):
 class StylusPage(wx.Panel):
     def __init__(self, parent, nav_hub):
         wx.Panel.__init__(self, parent)
+        self.SetBackgroundColour(wx.WHITE)
         self.navigation = nav_hub.navigation
         self.tracker = nav_hub.tracker
 
@@ -1838,6 +1855,7 @@ class StylusPage(wx.Panel):
 class StimulatorPage(wx.Panel):
     def __init__(self, parent, nav_hub):
         wx.Panel.__init__(self, parent)
+        self.SetBackgroundColour(wx.WHITE)
         self.navigation = nav_hub.navigation
 
         border = wx.FlexGridSizer(1, 2, 1)
@@ -1981,9 +1999,24 @@ class NavigationPanel(wx.Panel):
         Publisher.subscribe(self.OnUpdateNavigationPanel, "Update navigation panel")
 
     def OnUpdateNavigationPanel(self):
-        self.sizer.Fit(self)
-        if self.GetParent().IsExpanded():
-            self.GetParent().Fit()
+        panel = self
+        while panel is not None:
+            panel.InvalidateBestSize()
+            if isinstance(panel, scrolled.ScrolledPanel):
+                panel.Layout()
+                panel.FitInside()
+                break
+            if isinstance(panel, fpb.FoldPanelItem):
+                panel.ResizePanel()
+            elif isinstance(panel, fpb.FoldPanelBar):
+                height = panel.GetPanelsLength(0, 0)[2]
+                # Let captions shrink to the viewport when the scrollbar appears.
+                panel.SetMinSize((0, height))
+                panel.SetSize((-1, height))
+            elif panel.GetSizer() is not None:
+                panel.GetSizer().SetSizeHints(panel)
+                panel.GetSizer().Fit(panel)
+            panel = panel.GetParent()
 
     def OnCloseProject(self):
         self.tracker.ResetTrackerFiducials()
@@ -2316,9 +2349,7 @@ class ControlPanel(wx.Panel):
 
         self.target_selected = False
 
-        scroll_panel_size = wx.Size(-1, 150) if sys.platform != "win32" else wx.Size(-1, 230)
-        scroll_panel = scrolled.ScrolledPanel(self, -1, size=scroll_panel_size)
-        scroll_panel.SetupScrolling(scroll_x=False, scroll_y=True)
+        scroll_panel = wx.Panel(self, -1)
         self.scroll_panel = scroll_panel
 
         # Toggle button for neuronavigation
@@ -2982,8 +3013,11 @@ class ControlPanel(wx.Panel):
             for p in self.robot_panels.values():
                 p.ShowLabel(True)
 
-        self.scroll_panel.Layout()
-        self.Layout()
+        self.scroll_panel.InvalidateBestSize()
+        self.scroll_panel.GetSizer().Fit(self.scroll_panel)
+        self.sizer.SetSizeHints(self)
+        self.sizer.Fit(self)
+        Publisher.sendMessage("Update navigation panel")
         self.Refresh()
 
 
@@ -3117,12 +3151,9 @@ class MarkersPanel(wx.Panel, ColumnSorterMixin):
         sizer_main_coil = wx.FlexGridSizer(rows=1, cols=1, hgap=5, vgap=5)
         sizer_main_coil.Add(select_main_coil)
 
-        screen_width, screen_height = wx.DisplaySize()
-
-        # The marker list height is set to 120 pixels (accommodating 4 markers) if the screen height is
-        # at most 1080 pixels (a commonly used height in laptops). Otherwise, the height grows linearly with
-        # the screen height.
-        marker_list_height = max(120, int(screen_height / 5))
+        marker_list_height = max(
+            self.FromDIP(120), self.GetTopLevelParent().GetClientSize().height // 5
+        )
         self.marker_list_height = marker_list_height
 
         marker_list_ctrl = wx.ListCtrl(
@@ -3178,7 +3209,7 @@ class MarkersPanel(wx.Panel, ColumnSorterMixin):
 
         # Sub List Control
         brain_targets_list_ctrl = wx.ListCtrl(
-            self, style=wx.LC_REPORT, size=wx.Size(0, marker_list_height)
+            self, style=wx.LC_REPORT, size=wx.Size(0, marker_list_height // 2)
         )
         brain_targets_list_ctrl.InsertColumn(const.BRAIN_ID_COLUMN, "#")
         brain_targets_list_ctrl.SetColumnWidth(const.BRAIN_ID_COLUMN, 26)
@@ -3240,6 +3271,23 @@ class MarkersPanel(wx.Panel, ColumnSorterMixin):
         self.SetSizer(group_sizer)
         self.Update()
 
+        Publisher.subscribe(self.UpdateListSize, "Resize navigation panel")
+
+    def UpdateListSize(self):
+        if not self:
+            return
+        height = max(self.FromDIP(120), self.GetTopLevelParent().GetClientSize().height // 5)
+        if height == self.marker_list_height:
+            return
+        self.marker_list_height = height
+        for ctrl, ctrl_height in (
+            (self.marker_list_ctrl, height),
+            (self.brain_targets_list_ctrl, height // 2),
+        ):
+            ctrl.SetMinSize((0, ctrl_height))
+            ctrl.SetSize((-1, ctrl_height))
+        Publisher.sendMessage("Update navigation panel")
+
     # Required function for sorting the marker list
     def GetListCtrl(self):
         return self.marker_list_ctrl
@@ -3271,6 +3319,15 @@ class MarkersPanel(wx.Panel, ColumnSorterMixin):
         Publisher.subscribe(self.GetRotationPosition, "Send coil position and rotation")
         Publisher.subscribe(self.CreateMarkerEfield, "Create Marker from tangential")
         Publisher.subscribe(self.UpdateCortexMarker, "Update Cortex Marker")
+
+        # External controller (e.g. an experiment pipeline) attached via
+        # --remote-host: accept marker-creation requests from it.
+        _ext = ses.Session().GetConfig("external_controller")
+        if _ext:
+            Publisher.subscribe(
+                self.CreateMarkerFromExternalController,
+                "External Controller to Neuronavigation: Create Marker",
+            )
         Publisher.subscribe(
             self.UpdateCoilTarget, "NeuroSimo to Neuronavigation: Update coil target"
         )
@@ -3830,27 +3887,17 @@ class MarkersPanel(wx.Panel, ColumnSorterMixin):
             )
         Publisher.sendMessage("Update brain targets", brain_targets=brain_targets)
 
-    def ResizeListCtrl(self, width):
-        self.brain_targets_list_ctrl.SetMinSize((self.marker_list_ctrl.GetSize()[0], width))
-        self.marker_list_ctrl.SetMinSize((self.marker_list_ctrl.GetSize()[0], width))
-        self.brain_targets_list_ctrl.SetSize((self.marker_list_ctrl.GetSize()[0], width))
-        self.marker_list_ctrl.SetSize((self.marker_list_ctrl.GetSize()[0], width))
-
     def __restore_default_marker_view(self):
         """
         Restore the marker list to its default view state.
 
-        This hides the brain targets list, disables the vector field assembly,
-        and resizes the marker list control to full height. Called when all
-        markers are deleted or when the last marker with brain targets is removed.
+        This hides the brain targets list and disables the vector field assembly.
         """
         self.currently_focused_marker = None
         Publisher.sendMessage("Set vector field assembly visibility", enabled=False)
         self.brain_targets_list_ctrl.DeleteAllItems()
-        self.brain_targets_list_ctrl.Hide()
-        self.ResizeListCtrl(self.marker_list_height)
-        Publisher.sendMessage("Update navigation panel")
-        self.Update()
+        if self.brain_targets_list_ctrl.Hide():
+            Publisher.sendMessage("Update navigation panel")
 
     # Called when a marker on the list gets the focus by the user left-clicking on it.
     def RefreshBrainTargetList(self):
@@ -3886,12 +3933,9 @@ class MarkersPanel(wx.Panel, ColumnSorterMixin):
 
         self.currently_focused_marker = marker
         self.markers.SelectMarker(marker_id)
-        self.brain_targets_list_ctrl.DeleteAllItems()
         if marker.brain_target_list:
             Publisher.sendMessage("Set vector field assembly visibility", enabled=True)
             self.populate_sub_list(marker.brain_target_list)
-            self.brain_targets_list_ctrl.Show()
-            width = self.marker_list_height / 2
             Publisher.sendMessage(
                 "Redraw MEP mapping from brain targets",
                 marker_target=marker,
@@ -3899,11 +3943,9 @@ class MarkersPanel(wx.Panel, ColumnSorterMixin):
             )
         else:
             Publisher.sendMessage("Set vector field assembly visibility", enabled=False)
-            self.brain_targets_list_ctrl.Hide()
-            width = self.marker_list_height
-        self.ResizeListCtrl(width)
-        Publisher.sendMessage("Update navigation panel")
-        self.Update()
+            self.brain_targets_list_ctrl.DeleteAllItems()
+        if self.brain_targets_list_ctrl.Show(bool(marker.brain_target_list)):
+            Publisher.sendMessage("Update navigation panel")
 
     # Called when a marker on the list loses the focus by the user left-clicking on another marker.
     #
@@ -4750,6 +4792,34 @@ class MarkersPanel(wx.Panel, ColumnSorterMixin):
     def GetNextMarkerLabel(self):
         return self.markers.GetNextMarkerLabel()
 
+    def CreateMarkerFromExternalController(
+        self, position, orientation, marker_type=None, label=None, is_target=False
+    ):
+        """
+        Create a marker from a pose given in world (SimNIBS) space.
+
+        Called when an external controller (attached via --remote-host) sends
+        an 'External Controller to Neuronavigation: Create Marker' message.
+        The message payload arrives unpacked as keyword arguments (the relay
+        client injects it into the pubsub system). Converts the pose to
+        InVesalius space and hands it over to the regular marker-creation
+        flow.
+        """
+        from invesalius.data import imagedata_utils
+
+        position, orientation = imagedata_utils.convert_world_to_invesalius(position, orientation)
+        if position is None:
+            print("[W] External controller: no affine matrix -- cannot convert pose.", flush=True)
+            return
+        Publisher.sendMessage(
+            "Create marker",
+            position=position.tolist(),
+            orientation=orientation.tolist(),
+            marker_type=MarkerType(marker_type),
+            label=label,
+            is_target=is_target,
+        )
+
     def OnCreateMarker(
         self,
         evt=None,
@@ -4815,6 +4885,19 @@ class MarkersPanel(wx.Panel, ColumnSorterMixin):
             mep_value=mep_value,
         )
         self.markers.AddMarker(marker, render=True, focus=True)
+
+        # Report the realized marker pose (world space) to the external
+        # controller, if one is attached.
+        if ses.Session().GetConfig("external_controller"):
+            world_pos, world_ori = marker.to_world()
+            wx.CallAfter(
+                Publisher.sendMessage,
+                "From Neuronavigation: Coil target created",
+                markers=[
+                    [np.float64(i) for i in world_pos],
+                    [np.float64(i) for i in world_ori],
+                ],
+            )
 
     # Given a string, try to parse it as an integer, float, or string.
     #
