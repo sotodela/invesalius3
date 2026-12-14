@@ -771,6 +771,9 @@ class InnerTaskPanel(wx.Panel):
             Publisher.sendMessage("Clear targeting result options")
             Publisher.sendMessage("Show targeting Efield result",efield_norms=result['norms'],efield_vectors=result['vectors'],
                 id_list=result['id_list'],label='CSV grid '+str(request['coordinates']))
+            Publisher.sendMessage("CSV experiment Efield ready",request=request,result=result,
+                provenance={"head_model_json":getattr(self,"head_model_json",None),
+                    "mesh_root":getattr(self,"path_meshes",None),"coil_model_path":self.coil})
             message=f"CSV {request['coordinates']} at {request['intensity_v_per_m']:g} V/m applied to Efield tab; realistic-model field displayed at saved coil pose. No stimulation."
         except (ValueError,TypeError,KeyError,RuntimeError,OSError,AttributeError) as exc:
             if mode_changed:self.navigation.SetTargetingEfieldMode(previous_mode)
