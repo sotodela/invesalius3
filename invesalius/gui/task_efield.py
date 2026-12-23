@@ -726,9 +726,72 @@ class InnerTaskPanel(wx.Panel):
         self.lookup_table_path = targeting_file
 
     def OnGetNumericalEfieldInterface(self, callback):
-        from invesalius.data.efield_interface import NumericalEfieldInterface
+        """Expose generic model data and guarded numerical/UI capabilities.
 
-        callback(NumericalEfieldInterface(self))
+        Consumers own their adapters and numerical workflows. This callback
+        never imports a plugin and is unused during ordinary Efield navigation.
+        """
+        names = ("e_field_mesh", "coil", "coil_set", "ci", "co", "head_model_json",
+                 "path_meshes", "cortex_file", "meshes_file", "dIperdt_list",
+                 "lookup_table_path")
+        context = {name: getattr(self, name, None) for name in names}
+        context.update(schema="invesalius.efield_context.v1",
+                       roi_radius_mm=getattr(self, "efield_roi_radius_mm", 40.0),
+                       _reported_dIperdt=getattr(self, "_reported_dIperdt", None),
+                       display_held=bool(getattr(self.navigation, "efield_display_held", False)),
+                       calculation_lock=self.navigation.e_field_calculation_lock)
+
+        def check_current():
+            if (context["e_field_mesh"] is not self.e_field_mesh or
+                    context["coil"] != self.coil or context["coil_set"] != self.coil_set or
+                    context["head_model_json"] != getattr(self, "head_model_json", None)):
+                raise ValueError("Loaded Efield model changed; request fresh model data")
+
+        def api_call(method, **arguments):
+            check_current()
+            return getattr(self.navigation.neuronavigation_api, method)(**arguments)
+
+        def hold_display(active=True):
+            check_current()
+            self.navigation.SetEfieldDisplayHeld(active)
+
+        def report_currents(currents):
+            check_current()
+            self.Send_dI_per_dt_to_report(currents, self.ci, self.co)
+
+        def parameters_changed():
+            check_current()
+            self.navigation.MarkEfieldParametersChanged()
+
+        def apply_currents(currents):
+            check_current()
+            controls = ([self.input_coil1] if not self.coil_set else
+                        [self.input_coil1, self.input_coil2, self.input_coil3,
+                         self.input_coil4, self.input_coil5])
+            values = np.asarray(currents, dtype=float)
+            dt = float(self.input_dt.GetValue())
+            if (values.shape != (len(controls),) or not np.all(np.isfinite(values)) or
+                    not np.isfinite(dt) or dt <= 0):
+                raise ValueError("One finite current per channel and positive dt in microseconds are required")
+            delta = values * dt * 1e-6
+            if not np.all(np.isfinite(delta)):
+                raise ValueError("Current/time values overflow")
+            with self.navigation.e_field_calculation_lock:
+                check_current()
+                if not api_call("set_dIperdt", dIperdt=values.tolist()):
+                    raise ValueError("Efield service rejected currents")
+                for control, value in zip(controls, delta):
+                    control.ChangeValue(format(float(value), ".17g"))
+                self.input_coils = values.tolist()
+                parameters_changed()
+                report_currents(values.tolist())
+
+        context.update(validate=check_current, hold_display=hold_display,
+                       apply_currents=apply_currents, report_currents=report_currents,
+                       parameters_changed=parameters_changed,
+                       set_dIperdt=lambda **kw: api_call("set_dIperdt", **kw),
+                       update_efield_vectorROI=lambda **kw: api_call("update_efield_vectorROI", **kw))
+        callback(context)
 
     def OnReturnToLiveEfield(self):
         self.navigation.SetEfieldDisplayHeld(False)
