@@ -55,9 +55,10 @@ class MarkerTransformator:
             return
         z_offset = round(z_offset, 2)
 
-        marker.z_offset = z_offset
         displacement = np.array([0, 0, z_offset, 0, 0, 0])
         self.MoveMarker(marker=marker, displacement=displacement)
+        # Positive marker offsets point towards the scalp, opposite to local +Z.
+        marker.z_offset = round(marker.z_offset - z_offset, 2)
         # Notify the volume viewer about the updated marker
         Publisher.sendMessage(
             "Update marker",
@@ -198,29 +199,41 @@ class MarkerTransformator:
         """
         Project a marker to the scalp.
 
-        If opposite_side is True, the marker is projected to the other side of the scalp, compared to the original position.
-        If projecting from the brain to the scalp, this is done to avoid the marker being inside the scalp, where the normal vectors are not reliable.
+        For brain targets, align the outer scalp normal with the target. During movement,
+        keep the closest local point so the marker follows the scalp.
         """
         # XXX: The markers have y-coordinate inverted, compared to the 3d view. Hence, invert the y-coordinate here.
         marker_position = list(marker.position)
         marker_position[1] = -marker_position[1]
 
-        closest_point, closest_normal = self.surface_geometry.GetClosestPointOnSurface(
-            "scalp",
-            marker_position,
-            smooth_radius=SCALP_NORMAL_AVERAGING_RADIUS_MM,
-        )
-
         if opposite_side:
-            # Move to the other side of the scalp by going towards the closest point and then a bit further.
-            direction_vector = np.array(closest_point) - np.array(marker_position)
-            new_position = np.array(closest_point) + 1.1 * direction_vector
+            target = np.asarray(marker_position)
+            candidate = target
+            best_error = np.inf
+            # Start radially, then correct the tangential offset up to five times.
+            for attempt in range(6):
+                try:
+                    point, normal = self.surface_geometry.GetOuterPointOnScalp(
+                        candidate, smooth_radius=SCALP_NORMAL_AVERAGING_RADIUS_MM
+                    )
+                except RuntimeError:
+                    if attempt == 0:
+                        raise
+                    break  # A correction can miss the mesh near an opening.
 
-            # Re-compute the closest point and normal, but now for the new position.
+                offset = target - point
+                depth = -np.dot(offset, normal)
+                tangent = offset + depth * np.asarray(normal)
+                error = np.linalg.norm(tangent if depth >= 0 else offset)
+                if error < best_error:
+                    closest_point, closest_normal = point, normal
+                    best_error = error
+                if best_error <= 0.1:
+                    break
+                candidate = point + tangent
+        else:
             closest_point, closest_normal = self.surface_geometry.GetClosestPointOnSurface(
-                "scalp",
-                new_position,
-                smooth_radius=SCALP_NORMAL_AVERAGING_RADIUS_MM,
+                "scalp", marker_position, smooth_radius=SCALP_NORMAL_AVERAGING_RADIUS_MM
             )
 
         orientation = self.surface_geometry.OrientationFromNormal(closest_normal)
@@ -312,7 +325,6 @@ class MarkerTransformator:
         ]:
             stay_on_scalp = False
             direction = [0, 0, -1, 0, 0, 0]
-            marker.z_offset += 1
 
         elif keycode in [
             const.MOVE_MARKER_AWAY_KEYCODE,
@@ -320,7 +332,6 @@ class MarkerTransformator:
         ]:
             stay_on_scalp = False
             direction = [0, 0, 1, 0, 0, 0]
-            marker.z_offset -= 1
 
         if direction is None:
             return
@@ -337,6 +348,8 @@ class MarkerTransformator:
                 marker=marker,
                 displacement=displacement,
             )
+            if direction[2]:
+                marker.z_offset = round(marker.z_offset - direction[2], 2)
 
         marker.cortex_position_orientation = 6 * [None]
         # TODO: message box to delete the MEP

@@ -1949,20 +1949,14 @@ class RobotSetupPanel(wx.Panel):
 
         # --- Pressure force setpoint (slider) ---
         # Config and scaling (slider is integer)
-        self.pressure_recommended = 10.0
+        self.pressure_recommended = Robot.DEFAULT_PRESSURE
         self.pressure_match_tol = 0.1  # within 0.1 N counts as "at recommended"
 
-        self.pressure_min = 0.0
-        self.pressure_max = 40.0
+        self.pressure_min = Robot.MIN_PRESSURE
+        self.pressure_max = Robot.MAX_PRESSURE
         self.pressure_step = 1
         self.pressure_scale = int(1 / self.pressure_step)  # 1 for 1 resolution
-        self.pressure_setpoint = self.session.GetConfig(
-            "pressure_setpoint", self.pressure_recommended
-        )
-
-        self.pressure_setpoint = max(
-            self.pressure_min, min(self.pressure_max, float(self.pressure_setpoint))
-        )
+        self.pressure_setpoint = self.robot.GetPressureSetpoint()
 
         self.pressure_lbl = wx.StaticText(self, -1, _("Pressure setpoint (N):"))
         self.pressure_val_lbl = wx.StaticText(self, -1, f"{self.pressure_setpoint:.1f} N")
@@ -2396,7 +2390,7 @@ class TrackerTab(wx.Panel):
             clear_all = True
             tracker_id = self.tracker.tracker_id
             self.tracker.DisconnectTracker()
-            self.tracker.SetTracker(tracker_id, n_coils=self.n_coils)
+            self.tracker.SetTrackerWithProgress(tracker_id, self.n_coils, self.GetTopLevelParent())
         else:
             clear_all = False
 
@@ -2405,7 +2399,6 @@ class TrackerTab(wx.Panel):
         Publisher.sendMessage("Coil selection done", done=False)
 
     def OnChooseTracker(self, evt, ctrl):
-        Publisher.sendMessage("Begin busy cursor")
         Publisher.sendMessage("Update status text in GUI", label=_("Configuring tracker ..."))
         if hasattr(evt, "GetSelection"):
             choice = evt.GetSelection()
@@ -2417,13 +2410,12 @@ class TrackerTab(wx.Panel):
 
         self.tracker.DisconnectTracker()
         self.tracker.ResetTrackerFiducials()
-        self.tracker.SetTracker(choice, n_coils=self.n_coils)
+        self.tracker.SetTrackerWithProgress(choice, self.n_coils, self.GetTopLevelParent())
         Publisher.sendMessage("Update status text in GUI", label=_("Ready"))
         Publisher.sendMessage("Tracker changed")
         Publisher.sendMessage("Reset coil selection", n_coils=self.n_coils, clear_all=True)
         Publisher.sendMessage("Coil selection done", done=False)
         ctrl.SetSelection(self.tracker.tracker_id)
-        Publisher.sendMessage("End busy cursor")
 
     def OnChooseReferenceMode(self, evt, ctrl):
         Navigation(None, None).SetReferenceMode(evt.GetSelection())
