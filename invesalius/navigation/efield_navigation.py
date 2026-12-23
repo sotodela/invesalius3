@@ -32,7 +32,6 @@ import invesalius.data.vtk_utils as vtku
 import invesalius.session as ses
 from invesalius.data.coordinates import coil_projection_ray
 from invesalius.data.visualization.efield_visualizer import EFieldVisualizer
-from invesalius.data.surface_picking import picked_surface_point_id
 from invesalius.data.visualization.surface_painting_visualizer import SurfacePainting
 from invesalius.project import Project
 from invesalius.pubsub import pub as Publisher
@@ -286,23 +285,15 @@ class EFieldNavigation:
         picker.Pick(x, y, 0, renderer)
         if picker.GetCellId() < 0:
             return
-        picked_cell_id = picked_surface_point_id(
-            picker.GetDataSet(),
-            picker.GetCellId(),
-            picker.GetPickPosition(),
-            self.locator_efield,
-        )
-
-        if picked_cell_id < 0:
-            return
-
-        point = self.efield_mesh.GetPoint(picked_cell_id)
-        normal = picker.GetPickNormal()
+        cell = picker.GetDataSet().GetCell(picker.GetCellId())
         Publisher.sendMessage(
-            "Efield surface vertex picked",
-            point_index=picked_cell_id,
-            position=list(point),
-            normal=list(normal),
+            "Efield surface picked",
+            face_vertices=[
+                list(picker.GetDataSet().GetPoint(cell.GetPointId(i)))
+                for i in range(cell.GetNumberOfPoints())
+            ],
+            position=list(picker.GetPickPosition()),
+            normal=list(picker.GetPickNormal()),
         )
 
     def ShowEfieldValues(
