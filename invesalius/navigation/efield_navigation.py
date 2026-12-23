@@ -32,14 +32,14 @@ import invesalius.data.vtk_utils as vtku
 import invesalius.session as ses
 from invesalius.data.coordinates import coil_projection_ray
 from invesalius.data.visualization.efield_visualizer import EFieldVisualizer
-from invesalius.data.surface_brush import SurfaceDistanceBrush, picked_surface_point_id
+from invesalius.data.surface_picking import picked_surface_point_id
 from invesalius.data.visualization.surface_painting_visualizer import SurfacePainting
 from invesalius.project import Project
 from invesalius.pubsub import pub as Publisher
 
 
 class EFieldNavigation:
-    """Own E-field ROI selection, results, targeting data and exports."""
+    """Display Efield values, surface selections and point overlays."""
 
     def __init__(self, scene, interactor, actor_factory, refresh):
         self.plot_vector = None
@@ -55,7 +55,7 @@ class EFieldNavigation:
         self.efield_threshold = const.EFIELD_MAX_RANGE_SCALE
         self.efield_ROISize = const.EFIELD_ROI_SIZE
         self.efield_painting_token = None
-        self.targeting_display_active = False
+        self.display_held = False
         self.target_at_cortex = None
         self.save_automatically = False
         self.positions_above_threshold = None
@@ -63,106 +63,160 @@ class EFieldNavigation:
         self.Id_list = []
         self.target_radius_list = []
         self.visualizer = EFieldVisualizer(self, scene, interactor, actor_factory, refresh)
-        self.efield_targeting_area_enabled = False
-        self.efield_targeting_area_radius = const.EFIELD_ROI_SIZE
-        self.efield_targeting_area_ids = set()
-        self.efield_avoidance_ids = set()
-        self.efield_selection_kind = "roi"
-        self.efield_avoidance_action = "add"
-        self.efield_avoidance_target_key = ""
-        self.avoidance_surface_brush = None
-        self.efield_targeting_area_picker = vtkCellPicker()
-        self.efield_targeting_area_picker.SetTolerance(1e-3)
-        self.targeting_interactor = interactor
-        self.targeting_pick_observer = interactor.AddObserver("LeftButtonPressEvent", self.OnPickEfieldTargetingArea)
-        self.csv_grid_actors=[]
-        self.csv_grid_id=None
-        self.csv_grid_picker_observer=interactor.AddObserver("RightButtonPressEvent",self.OnPickCsvGrid)
+        self.surface_picking_enabled = False
+        self.surface_picker = vtkCellPicker()
+        self.surface_picker.SetTolerance(1e-3)
+        self.surface_interactor = interactor
+        self.surface_pick_observer = interactor.AddObserver(
+            "LeftButtonPressEvent", self.OnPickSurfacePoint
+        )
+        self.point_overlay_actors = []
+        self.point_overlay_id = None
+        self.point_overlay_picker_observer = interactor.AddObserver(
+            "RightButtonPressEvent", self.OnPickOverlayPoint
+        )
         self._bind_events()
 
     def dispose(self):
-        self.ClearCsvGrid()
-        self.targeting_interactor.RemoveObserver(self.csv_grid_picker_observer)
-        self.targeting_interactor.RemoveObserver(self.targeting_pick_observer)
+        self.ClearPointOverlay()
+        self.surface_interactor.RemoveObserver(self.point_overlay_picker_observer)
+        self.surface_interactor.RemoveObserver(self.surface_pick_observer)
         Publisher.unsubscribe_owner(self)
         self.StopEfieldPainting()
         self.visualizer.dispose()
 
-    def ClearCsvGrid(self):
-        for actor in self.csv_grid_actors:self.visualizer.ren.renderer.RemoveActor(actor)
-        self.csv_grid_actors=[];self.csv_grid_id=None
-        if getattr(self,"csv_grid_selection",None) is not None:
-            self.visualizer.ren.renderer.RemoveActor(self.csv_grid_selection)
-        self.csv_grid_selection=None
+    def ClearPointOverlay(self):
+        for actor in self.point_overlay_actors:
+            self.visualizer.ren.renderer.RemoveActor(actor)
+        self.point_overlay_actors = []
+        self.point_overlay_id = None
+        if getattr(self, "point_overlay_selection", None) is not None:
+            self.visualizer.ren.renderer.RemoveActor(self.point_overlay_selection)
+        self.point_overlay_selection = None
         self.visualizer.Refresh()
 
-    def ShowCsvGrid(self,grid,grid_id,show_labels=True):
+    def ShowPointOverlay(self, points_mm, edges, labels, overlay_id):
         from vtkmodules.vtkCommonCore import vtkPoints
-        from vtkmodules.vtkCommonDataModel import vtkPolyData,vtkCellArray
-        from vtkmodules.vtkRenderingCore import vtkActor,vtkPolyDataMapper,vtkPointPicker,vtkBillboardTextActor3D
-        self.ClearCsvGrid()
-        points=vtkPoints();vertices=vtkCellArray();lines=vtkCellArray()
-        lookup={tuple(xy):i for i,(xy,p) in enumerate(grid)}
-        xs=sorted({x for x,y in lookup});ys=sorted({y for x,y in lookup})
-        dx=min((b-a for a,b in zip(xs,xs[1:])),default=1)
-        dy=min((b-a for a,b in zip(ys,ys[1:])),default=1)
-        for i,((x,y),point) in enumerate(grid):
-            points.InsertNextPoint(point);vertices.InsertNextCell(1);vertices.InsertCellPoint(i)
-            for neighbor in ((x+dx,y),(x,y+dy)):
-                if neighbor in lookup:
-                    lines.InsertNextCell(2);lines.InsertCellPoint(i);lines.InsertCellPoint(lookup[neighbor])
-        poly=vtkPolyData();poly.SetPoints(points);poly.SetVerts(vertices);poly.SetLines(lines)
-        mapper=vtkPolyDataMapper();mapper.SetInputData(poly)
+        from vtkmodules.vtkCommonDataModel import vtkPolyData, vtkCellArray
+        from vtkmodules.vtkRenderingCore import (
+            vtkActor,
+            vtkPolyDataMapper,
+            vtkPointPicker,
+            vtkBillboardTextActor3D,
+        )
+
+        self.ClearPointOverlay()
+        points = vtkPoints()
+        vertices = vtkCellArray()
+        lines = vtkCellArray()
+        for i, point in enumerate(points_mm):
+            points.InsertNextPoint(point)
+            vertices.InsertNextCell(1)
+            vertices.InsertCellPoint(i)
+        for start, end in edges:
+            lines.InsertNextCell(2)
+            lines.InsertCellPoint(start)
+            lines.InsertCellPoint(end)
+        poly = vtkPolyData()
+        poly.SetPoints(points)
+        poly.SetVerts(vertices)
+        poly.SetLines(lines)
+        mapper = vtkPolyDataMapper()
+        mapper.SetInputData(poly)
         mapper.SetResolveCoincidentTopologyToPolygonOffset()
         mapper.SetRelativeCoincidentTopologyPointOffsetParameter(-10)
-        mapper.SetRelativeCoincidentTopologyLineOffsetParameters(0,-10)
-        actor=vtkActor();actor.SetMapper(mapper);actor.GetProperty().SetColor(0,1,.8)
-        actor.GetProperty().SetPointSize(9);actor.GetProperty().SetLineWidth(2)
-        self.visualizer.ren.renderer.AddActor(actor);self.csv_grid_actors.append(actor)
-        self.csv_grid_picker=vtkPointPicker();self.csv_grid_picker.SetTolerance(.015)
-        self.csv_grid_picker.PickFromListOn();self.csv_grid_picker.AddPickList(actor)
-        self.csv_grid_id=grid_id;self.csv_grid_count=len(grid)
-        self.csv_grid_points=[point for xy,point in grid]
-        if show_labels:
-            for (x,y),point in grid:
-                if x%6 or y%6:continue
-                label=vtkBillboardTextActor3D();label.SetInput(f'({x},{y})');label.SetPosition(point)
-                label.GetTextProperty().SetFontSize(14);label.GetTextProperty().SetColor(1,1,0)
-                label.PickableOff();self.visualizer.ren.renderer.AddActor(label);self.csv_grid_actors.append(label)
+        mapper.SetRelativeCoincidentTopologyLineOffsetParameters(0, -10)
+        actor = vtkActor()
+        actor.SetMapper(mapper)
+        actor.GetProperty().SetColor(0, 1, 0.8)
+        actor.GetProperty().SetPointSize(9)
+        actor.GetProperty().SetLineWidth(2)
+        self.visualizer.ren.renderer.AddActor(actor)
+        self.point_overlay_actors.append(actor)
+        self.point_overlay_picker = vtkPointPicker()
+        self.point_overlay_picker.SetTolerance(0.015)
+        self.point_overlay_picker.PickFromListOn()
+        self.point_overlay_picker.AddPickList(actor)
+        self.point_overlay_id = overlay_id
+        self.point_overlay_count = len(points_mm)
+        self.point_overlay_points = list(points_mm)
+        for text, point in labels:
+            label = vtkBillboardTextActor3D()
+            label.SetInput(text)
+            label.SetPosition(point)
+            label.GetTextProperty().SetFontSize(14)
+            label.GetTextProperty().SetColor(1, 1, 0)
+            label.PickableOff()
+            self.visualizer.ren.renderer.AddActor(label)
+            self.point_overlay_actors.append(label)
         self.visualizer.Refresh()
 
-    def HighlightCsvGridPoint(self,grid_id,index):
-        if grid_id!=self.csv_grid_id or not 0<=index<self.csv_grid_count:return
+    def HighlightOverlayPoint(self, overlay_id, index):
+        if (
+            overlay_id != self.point_overlay_id
+            or not 0 <= index < self.point_overlay_count
+        ):
+            return
         from vtkmodules.vtkFiltersSources import vtkSphereSource
-        from vtkmodules.vtkRenderingCore import vtkActor,vtkPolyDataMapper
-        if getattr(self,"csv_grid_selection",None) is None:
-            sphere=vtkSphereSource();sphere.SetRadius(1.2)
-            sphere.SetThetaResolution(24);sphere.SetPhiResolution(24)
-            mapper=vtkPolyDataMapper();mapper.SetInputConnection(sphere.GetOutputPort())
-            actor=vtkActor();actor.SetMapper(mapper);actor.PickableOff()
-            actor.GetProperty().SetColor(1,.1,1)
-            actor.GetProperty().SetAmbient(.7);actor.GetProperty().SetDiffuse(.3)
-            self.csv_grid_selection=actor
+        from vtkmodules.vtkRenderingCore import vtkActor, vtkPolyDataMapper
+
+        if getattr(self, "point_overlay_selection", None) is None:
+            sphere = vtkSphereSource()
+            sphere.SetRadius(1.2)
+            sphere.SetThetaResolution(24)
+            sphere.SetPhiResolution(24)
+            mapper = vtkPolyDataMapper()
+            mapper.SetInputConnection(sphere.GetOutputPort())
+            actor = vtkActor()
+            actor.SetMapper(mapper)
+            actor.PickableOff()
+            actor.GetProperty().SetColor(1, 0.1, 1)
+            actor.GetProperty().SetAmbient(0.7)
+            actor.GetProperty().SetDiffuse(0.3)
+            self.point_overlay_selection = actor
             self.visualizer.ren.renderer.AddActor(actor)
-        self.csv_grid_selection.SetPosition(self.csv_grid_points[index])
+        self.point_overlay_selection.SetPosition(self.point_overlay_points[index])
         self.visualizer.Refresh()
 
-    def OnPickCsvGrid(self,obj,event):
-        if self.csv_grid_id is None:return
-        x,y=self.targeting_interactor.GetEventPosition()
-        self.csv_grid_picker.Pick(x,y,0,self.visualizer.ren.renderer)
-        index=self.csv_grid_picker.GetPointId()
-        if 0<=index<self.csv_grid_count:
-            self.HighlightCsvGridPoint(self.csv_grid_id,index)
-            Publisher.sendMessage("CSV cortex grid point picked",grid_id=self.csv_grid_id,index=index)
+    def OnPickOverlayPoint(self, obj, event):
+        if self.point_overlay_id is None:
+            return
+        x, y = self.surface_interactor.GetEventPosition()
+        self.point_overlay_picker.Pick(x, y, 0, self.visualizer.ren.renderer)
+        index = self.point_overlay_picker.GetPointId()
+        if 0 <= index < self.point_overlay_count:
+            self.HighlightOverlayPoint(self.point_overlay_id, index)
+            Publisher.sendMessage(
+                "Efield overlay point picked",
+                overlay_id=self.point_overlay_id,
+                index=index,
+            )
+
+    def EnableSurfacePicking(self, enabled=True):
+        self.surface_picking_enabled = bool(enabled)
+
+    def ShowSurfaceSelection(self, layers):
+        if self.efield_mesh is None:
+            return
+        self.visualizer.RestoreEfieldBaseColors()
+        for layer in layers:
+            for point in layer["point_ids"]:
+                if 0 <= point < self.visualizer.colors_init.GetNumberOfTuples():
+                    self.visualizer.colors_init.InsertTuple(point, layer["color"])
+        self.efield_mesh.GetPointData().SetScalars(self.visualizer.colors_init)
+        self.visualizer.RecolorEfieldActor()
+        self.visualizer.Refresh()
 
     def _bind_events(self):
-        Publisher.subscribe(self.HighlightCsvGridPoint,"Highlight CSV cortex grid point")
-        Publisher.subscribe(self.ShowCsvGrid,"Show CSV cortex grid")
-        Publisher.subscribe(self.ClearCsvGrid,"Clear CSV cortex grid")
-        Publisher.subscribe(self.ClearCsvGrid,"Close project data")
-        Publisher.subscribe(self.SetTargetingDisplayMode, "Targeting Efield mode changed")
-        Publisher.subscribe(self.SetEfieldAvoidanceArea, "Set Efield avoidance area")
+        Publisher.subscribe(self.EnableSurfacePicking, "Enable Efield surface picking")
+        Publisher.subscribe(self.ShowSurfaceSelection, "Show Efield surface selection")
+        Publisher.subscribe(
+            self.HighlightOverlayPoint, "Highlight Efield overlay point"
+        )
+        Publisher.subscribe(self.ShowPointOverlay, "Show Efield point overlay")
+        Publisher.subscribe(self.ClearPointOverlay, "Clear Efield point overlay")
+        Publisher.subscribe(self.ClearPointOverlay, "Close project data")
+        Publisher.subscribe(self.SetDisplayHeld, "Efield display hold changed")
         Publisher.subscribe(
             self.UpdateEfieldPointLocation, "Update point location for e-field calculation"
         )
@@ -194,15 +248,10 @@ class EFieldNavigation:
         Publisher.subscribe(self.Getdiperdtforreport, "Get diperdt used in efield calculation")
         Publisher.subscribe(self.UpdateTractSeedBasedEfield, "Update tract seed based efield")
         Publisher.subscribe(self.Get_meshes_paths_to_report, "Get path meshes")
-        Publisher.subscribe(self.EnableEfieldTargetingAreaSelection, "Enable Efield targeting area selection")
-        Publisher.subscribe(self.ClearEfieldTargetingAreaSelection, "Clear Efield targeting area")
-        Publisher.subscribe(self.SendEfieldTargetingAreaSelection, "Get Efield targeting area")
-        Publisher.subscribe(self.SendProjectedCoilRoi,"Get coil projected targeting ROI")
-        Publisher.subscribe(self.SendWholeEfieldTargetingArea, "Get whole Efield targeting area")
-        Publisher.subscribe(self.ShowTargetingEfieldResult, "Show targeting Efield result")
+        Publisher.subscribe(self.ShowEfieldValues, "Show Efield values")
 
-    def SetTargetingDisplayMode(self, active):
-        self.targeting_display_active = bool(active)
+    def SetDisplayHeld(self, active):
+        self.display_held = bool(active)
         if not active:
             self.last_efield_cell_id = None
             self.radius_list.Reset()
@@ -211,112 +260,14 @@ class EFieldNavigation:
             self.visualizer.clear()
             self.visualizer.ReturnToDefaultColorActor()
 
-    def EnableEfieldTargetingAreaSelection(self, enable=True, radius=None, selection_kind="roi", avoidance_action="add", avoidance_target_key=""):
-        if selection_kind not in ("roi", "avoidance"):
-            raise ValueError("Unknown E-field area selection kind")
-        if avoidance_action not in ("add", "erase"):
-            raise ValueError("Unknown avoidance brush action")
-        self.efield_selection_kind = selection_kind
-        self.efield_avoidance_action = avoidance_action
-        self.efield_avoidance_target_key = avoidance_target_key
-        self.efield_targeting_area_enabled = enable
-        if radius is not None:
-            self.efield_targeting_area_radius = radius
-        Publisher.sendMessage(
-            "Efield targeting area selection status",
-            enabled=enable,
-            available=self.efield_mesh is not None,
-            selected_ids=sorted(self.efield_targeting_area_ids),
-        )
-
-    def SetEfieldAvoidanceArea(self, selected_ids, target_key="", notify=True):
-        self.efield_avoidance_target_key = target_key
-        self.efield_avoidance_ids = set(int(value) for value in selected_ids)
-        if self.efield_mesh is not None:
-            self.visualizer.InitializeColorArray()
-            self._UpdateEfieldTargetingAreaHighlight()
-        if notify:
-            if target_key:
-                Publisher.sendMessage("Efield avoidance area selected", selected_ids=sorted(self.efield_avoidance_ids), target_key=target_key)
-            else:
-                Publisher.sendMessage("Efield avoidance area selected", selected_ids=sorted(self.efield_avoidance_ids))
-
-    def ClearEfieldTargetingAreaSelection(self):
-        self.efield_targeting_area_ids.clear()
-        if self.efield_mesh is not None:
-            self.visualizer.InitializeColorArray()
-            self.efield_mesh.GetPointData().SetScalars(self.visualizer.colors_init)
-            self.visualizer.RecolorEfieldActor()
-            self.visualizer.Refresh()
-        self.SendEfieldTargetingAreaSelection()
-
-    def SendProjectedCoilRoi(self,coil_position):
-        """Select mesh vertices within the Efield-tab radius of the coil projection."""
-        try:
-            from vtkmodules.vtkCommonCore import vtkPoints
-            from vtkmodules.vtkCommonTransforms import vtkTransform
-            from vtkmodules.vtkFiltersGeneral import vtkOBBTree
-            if self.efield_mesh is None:raise ValueError("Load the Efield cortex mesh first")
-            radius=float(self.efield_ROISize)
-            if not np.isfinite(radius) or radius<=0:raise ValueError("Efield ROI radius must be positive")
-            origin=np.asarray(coil_position['position'],float)*[1,-1,1]
-            transform=vtkTransform()
-            x,y,z=coil_position['orientation']
-            transform.RotateZ(z);transform.RotateY(y);transform.RotateX(x)
-            normal=np.asarray(transform.TransformVector([0,0,1]))
-            locator=vtkOBBTree();locator.SetDataSet(self.efield_mesh);locator.BuildLocator()
-            hits=[]
-            for sign in (-1,1):
-                points=vtkPoints();locator.IntersectWithLine(origin,(origin+sign*1000*normal),points,None)
-                hits.extend(np.asarray(points.GetPoint(i)) for i in range(points.GetNumberOfPoints()))
-            if not hits:raise ValueError("Selected coil normal does not intersect the cortex")
-            center=min(hits,key=lambda point:np.linalg.norm(point-origin))
-            ids=[i for i in range(self.efield_mesh.GetNumberOfPoints())
-                 if np.linalg.norm(np.asarray(self.efield_mesh.GetPoint(i))-center)<=radius]
-            if not ids:raise ValueError("No cortex vertices inside the coil-projected ROI")
-            self.efield_targeting_area_ids=set(ids)
-            self.SendEfieldTargetingAreaSelection()
-            Publisher.sendMessage("Targeting Efield display status",message=f"Coil-projected ROI: {len(ids)} vertices, radius {radius:g} mm")
-        except (ValueError,KeyError,TypeError) as exc:
-            Publisher.sendMessage("Targeting Efield display status",message=str(exc))
-
-    def SendEfieldTargetingAreaSelection(self):
-        Publisher.sendMessage(
-            "Efield targeting area selected",
-            selected_ids=sorted(self.efield_targeting_area_ids),
-        )
-
-    def SendWholeEfieldTargetingArea(self):
-        if self.efield_mesh is None:
-            Publisher.sendMessage(
-                "Efield targeting area selection status",
-                enabled=self.efield_targeting_area_enabled,
-                available=False,
-                selected_ids=[],
-            )
-            return
-
-        selected_ids = list(range(self.efield_mesh.GetNumberOfPoints()))
-        self.efield_targeting_area_ids = set(selected_ids)
-        Publisher.sendMessage(
-            "Efield targeting area selected",
-            selected_ids=selected_ids,
-        )
-
-    def OnPickEfieldTargetingArea(self, obj, evt):
-        if not self.efield_targeting_area_enabled:
+    def OnPickSurfacePoint(self, obj, evt):
+        if not self.surface_picking_enabled:
             return
         if self.efield_mesh is None or self.efield_painting_token is None:
-            Publisher.sendMessage(
-                "Efield targeting area selection status",
-                enabled=True,
-                available=False,
-                selected_ids=sorted(self.efield_targeting_area_ids),
-            )
             return
 
-        x, y = self.targeting_interactor.GetEventPosition()
-        picker = self.efield_targeting_area_picker
+        x, y = self.surface_interactor.GetEventPosition()
+        picker = self.surface_picker
         surface = SurfacePainting().targets.get("E-field")
         surface_map = surface.display_map if surface is not None else None
         if surface_map is None:
@@ -336,7 +287,10 @@ class EFieldNavigation:
         if picker.GetCellId() < 0:
             return
         picked_cell_id = picked_surface_point_id(
-            picker.GetDataSet(), picker.GetCellId(), picker.GetPickPosition(), self.locator_efield
+            picker.GetDataSet(),
+            picker.GetCellId(),
+            picker.GetPickPosition(),
+            self.locator_efield,
         )
 
         if picked_cell_id < 0:
@@ -345,68 +299,15 @@ class EFieldNavigation:
         point = self.efield_mesh.GetPoint(picked_cell_id)
         normal = picker.GetPickNormal()
         Publisher.sendMessage(
-            "Efield targeting cortex point picked",
+            "Efield surface vertex picked",
             point_index=picked_cell_id,
             position=list(point),
             normal=list(normal),
         )
 
-        try:
-            self.ApplyEfieldAreaBrush(picked_cell_id)
-        except ValueError as exc:
-            Publisher.sendMessage("Targeting Efield display status", message=str(exc))
-
-    def ApplyEfieldAreaBrush(self, point_id):
-        if self.efield_selection_kind == "avoidance":
-            if self.avoidance_surface_brush is None or self.avoidance_surface_brush.mesh is not self.efield_mesh:
-                self.avoidance_surface_brush = SurfaceDistanceBrush(self.efield_mesh)
-            selected_ids = self.avoidance_surface_brush.points_within_radius(point_id, self.efield_targeting_area_radius)
-            if self.efield_avoidance_action == "erase":
-                self.efield_avoidance_ids.difference_update(selected_ids)
-            else:
-                self.efield_avoidance_ids.update(selected_ids)
-            target_key = getattr(self, "efield_avoidance_target_key", "")
-            if target_key:
-                Publisher.sendMessage("Efield avoidance area selected", selected_ids=sorted(self.efield_avoidance_ids), target_key=target_key)
-            else:
-                Publisher.sendMessage("Efield avoidance area selected", selected_ids=sorted(self.efield_avoidance_ids))
-        else:
-            selected_ids = self._GetEfieldIdsAroundCell(point_id) or [point_id]
-            self.efield_targeting_area_ids.update(selected_ids)
-            self.SendEfieldTargetingAreaSelection()
-        self._UpdateEfieldTargetingAreaHighlight()
-
-    def _GetEfieldIdsAroundCell(self, cell_id):
-        if self.locator_efield is None or self.efield_mesh is None:
-            return []
-
-        ids = vtkIdList()
-        self.locator_efield.FindPointsWithinRadius(
-            float(self.efield_targeting_area_radius),
-            self.efield_mesh.GetPoint(cell_id),
-            ids,
-        )
-        return [ids.GetId(i) for i in range(ids.GetNumberOfIds())]
-
-    def _UpdateEfieldTargetingAreaHighlight(self):
-        if self.efield_mesh is None:
-            return
-        # Reset the base colors first, otherwise erased patches remain orange.
-        self.visualizer.RestoreEfieldBaseColors()
-        if self.efield_selection_kind == "roi":
-            for selected_id in self.efield_targeting_area_ids:
-                if 0 <= selected_id < self.visualizer.colors_init.GetNumberOfTuples():
-                    self.visualizer.colors_init.InsertTuple(selected_id, [0, 220, 190])
-
-        for selected_id in self.efield_avoidance_ids:
-            if 0 <= selected_id < self.visualizer.colors_init.GetNumberOfTuples():
-                self.visualizer.colors_init.InsertTuple(selected_id, [255, 90, 40])
-
-        self.efield_mesh.GetPointData().SetScalars(self.visualizer.colors_init)
-        self.visualizer.RecolorEfieldActor()
-        self.visualizer.Refresh()
-
-    def ShowTargetingEfieldResult(self, efield_norms, id_list=None, label=None, efield_vectors=None):
+    def ShowEfieldValues(
+        self, efield_norms, id_list=None, label=None, efield_vectors=None
+    ):
         try:
             if self.efield_mesh is None:
                 raise ValueError("E-field cortex mesh is not loaded")
@@ -414,12 +315,22 @@ class EFieldNavigation:
             if values.size == 0 or not np.all(np.isfinite(values)):
                 raise ValueError("result E-field is empty or nonfinite")
             n_points = self.efield_mesh.GetNumberOfPoints()
-            ids = list(range(values.size)) if id_list is None or len(id_list) == 0 else [int(i) for i in id_list]
+            ids = (
+                list(range(values.size))
+                if id_list is None or len(id_list) == 0
+                else [int(i) for i in id_list]
+            )
             # Explicit ROI rows remain paired, even if a reordered ROI covers the whole mesh.
             if len(ids) == values.size:
-                rows = [(point_id, row) for row, point_id in enumerate(ids) if 0 <= point_id < n_points]
+                rows = [
+                    (point_id, row)
+                    for row, point_id in enumerate(ids)
+                    if 0 <= point_id < n_points
+                ]
             elif values.size == n_points:
-                rows = [(point_id, point_id) for point_id in ids if 0 <= point_id < n_points]
+                rows = [
+                    (point_id, point_id) for point_id in ids if 0 <= point_id < n_points
+                ]
             else:
                 raise ValueError(f"{values.size} E-field values for {len(ids)} ROI ids")
             if not rows:
@@ -430,11 +341,17 @@ class EFieldNavigation:
             vectors = None
             if efield_vectors is not None:
                 vectors = np.asarray(efield_vectors, dtype=float)
-                if vectors.shape != (values.size, 3) or not np.all(np.isfinite(vectors)):
-                    raise ValueError("one finite 3D field vector is required per E-field value")
+                if vectors.shape != (values.size, 3) or not np.all(
+                    np.isfinite(vectors)
+                ):
+                    raise ValueError(
+                        "one finite 3D field vector is required per E-field value"
+                    )
                 vectors = vectors[sample_rows]
         except (TypeError, ValueError) as exc:
-            Publisher.sendMessage("Targeting Efield display status", message=f"Cannot display targeting result: {exc}")
+            Publisher.sendMessage(
+                "Efield display status", message=f"Cannot display Efield values: {exc}"
+            )
             return
 
         self.visualizer.RemoveEfieldTargetingActors()
@@ -464,8 +381,8 @@ class EFieldNavigation:
         # Use the same scheduled visualization update as the live E-field path.
         self.GetEfieldMaxMin(self.e_field_norms)
         Publisher.sendMessage(
-            "Targeting Efield display status",
-            message=f"Displayed targeting result on {len(ids)} cortex points",
+            "Efield display status",
+            message=f"Displayed Efield values on {len(ids)} cortex points",
         )
 
     def StopEfieldPainting(self):
@@ -743,9 +660,9 @@ class EFieldNavigation:
 
     def InitEfield(self, e_field_brain, painting_token):
         if self.efield_mesh is not e_field_brain.e_field_mesh:
-            self.efield_avoidance_ids.clear()
-            self.avoidance_surface_brush = None
-            Publisher.sendMessage("Efield avoidance area selected", selected_ids=[], reset=True)
+            Publisher.sendMessage(
+                "Efield mesh geometry changed", mesh=e_field_brain.e_field_mesh
+            )
         self.efield_painting_token = painting_token
         self.e_field_mesh_normals = e_field_brain.e_field_mesh_normals
         self.e_field_mesh_centers = e_field_brain.e_field_mesh_centers
@@ -796,7 +713,7 @@ class EFieldNavigation:
             self.last_efield_cell_id = None
 
     def UpdateEfieldPointLocation(self, m_img, coord, queue_IDs):
-        if self.targeting_display_active or self.efield_painting_token is None:
+        if self.display_held or self.efield_painting_token is None:
             return
         [coil_dir, norm, coil_norm, p1] = coil_projection_ray(m_img, coord)
         intersectingCellIds = vtku.find_cells_along_line(p1, norm, self.locator_efield_cell)
@@ -838,7 +755,7 @@ class EFieldNavigation:
             pass
 
     def UpdateEfieldPointLocationOffline(self, m_img, coord, list_index):
-        if self.targeting_display_active:
+        if self.display_held:
             return
         [coil_dir, norm, coil_norm, p1] = coil_projection_ray(m_img, coord)
         intersectingCellIds = vtku.find_cells_along_line(p1, norm, self.locator_efield_cell)
@@ -869,7 +786,7 @@ class EFieldNavigation:
         Publisher.sendMessage("Send coil position and rotation", T_rot=T_rot, cp=cp, m_img=m_img)
 
     def GetEnorm(self, enorm_data, plot_vector, current_revision=None):
-        if self.targeting_display_active or self.efield_painting_token is None:
+        if self.display_held or self.efield_painting_token is None:
             return
         result_revision = enorm_data[5] if len(enorm_data) > 5 else current_revision
         if current_revision is not None and result_revision != current_revision:

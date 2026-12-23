@@ -362,7 +362,10 @@ class EFieldVisualizer:
 
     def RestoreEfieldBaseColors(self):
         self.InitializeColorArray()
-        if self.efield.e_field_norms is None or getattr(self, "efield_lut", None) is None:
+        if (
+            self.efield.e_field_norms is None
+            or getattr(self, "efield_lut", None) is None
+        ):
             return
         for point_id, value in zip(self.efield.Id_list, self.efield.e_field_norms):
             if 0 <= point_id < self.colors_init.GetNumberOfTuples():

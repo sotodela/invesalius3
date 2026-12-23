@@ -131,7 +131,7 @@ class EFieldCalculationThread(threading.Thread):
 
                     if (
                         not self.navigation.e_field_loaded
-                        or self.navigation.targeting_efield_active
+                        or self.navigation.efield_display_held
                         or revision != self.navigation.e_field_revision
                     ):
                         continue
@@ -148,8 +148,10 @@ class EFieldCalculationThread(threading.Thread):
                                 enorm = self.enorm_debug
                             else:
                                 with self.navigation.e_field_calculation_lock:
-                                    if (self.navigation.targeting_efield_active or
-                                            revision != self.navigation.e_field_revision):
+                                    if (
+                                        self.navigation.efield_display_held
+                                        or revision != self.navigation.e_field_revision
+                                    ):
                                         continue
                                     enorm = self.neuronavigation_api.update_efield_vectorROIMax(
                                         position=cp,
@@ -160,7 +162,7 @@ class EFieldCalculationThread(threading.Thread):
                             if (
                                 self.event.is_set()
                                 or not self.navigation.e_field_loaded
-                                or self.navigation.targeting_efield_active
+                                or self.navigation.efield_display_held
                                 or revision != self.navigation.e_field_revision
                             ):
                                 continue

@@ -48,12 +48,9 @@ import wx
 import wx.lib.masked.numctrl
 
 import invesalius.constants as const
-import invesalius.data.imagedata_utils as imagedata_utils
-from invesalius.data.e_field import Get_coil_position
 import invesalius.gui.dialogs as dlg
 import invesalius.session as ses
 from invesalius.data.e_field import EFieldBrain
-from invesalius.data.targeting import extract_targeting_roi_fields, map_targets_to_mesh, recalculate_targeting_field, resolve_target_avoidance, recalculate_voltage_field, prepare_optimizer_geometry, capture_field_export_geometry, live_targeting_currents, calculate_direction_basis
 from invesalius.i18n import tr as _
 from invesalius.navigation.efield_navigation import EFieldSurfaceMode
 from invesalius.navigation.navigation import Navigation
@@ -383,14 +380,10 @@ class InnerTaskPanel(wx.Panel):
         Publisher.subscribe(self.SendNeuronavigationApi, "Send Neuronavigation Api")
         Publisher.subscribe(self.GetEfieldDataStatus, "Get status of Efield saved data")
         Publisher.subscribe(self.GetIds, "Get dI for mtms")
-        Publisher.subscribe(self.OnRequestEfieldsForTargeting, "Request Efields for targeting")
-        Publisher.subscribe(self.OnCalculateDirectionBasis, "Calculate Efield direction basis")
-        Publisher.subscribe(self.OnTargetingCsvPath, "Send targeting file path")
-        Publisher.subscribe(self.OnCsvGridContext, "Request CSV grid context")
-        Publisher.subscribe(self.OnApplyCsvSettings, "Apply CSV Efield settings")
-        Publisher.subscribe(self.OnRecalculateTargetingEfield, "Recalculate targeting Efield result")
-        Publisher.subscribe(self.OnValidateVoltageSettings, "Recalculate voltage settings Efield")
-        Publisher.subscribe(self.OnApplyLiveTargetingSolution, "Set live targeting Efield currents")
+        Publisher.subscribe(self.OnLookupTablePath, "Send targeting file path")
+        Publisher.subscribe(
+            self.OnGetNumericalEfieldInterface, "Get numerical Efield interface"
+        )
         Publisher.subscribe(self.OnReturnToLiveEfield, "Return to live Efield")
         Publisher.subscribe(self.OnSaveEfield, "Request Efield save")
 
@@ -538,8 +531,8 @@ class InnerTaskPanel(wx.Panel):
         )
         self.navigation.MarkEfieldParametersChanged()
         self.coil = coil_model_path
-        Publisher.sendMessage("Efield model changed")
         self.coil_set = coil_set
+        Publisher.sendMessage("Efield model changed")
         self.Send_meshes_coil_paths_to_report()
 
     def UpdateNavigationStatus(self, nav_status, vis_status):
@@ -557,6 +550,7 @@ class InnerTaskPanel(wx.Panel):
 
     def OnSelectROISize(self, evt, ctrl):
         ROI_size = ctrl.GetValue()
+        self.efield_roi_radius_mm = ROI_size
         Publisher.sendMessage("Update Efield ROI size", data=ROI_size)
 
     def OnGetEfieldMesh(self, efield_mesh):
@@ -564,11 +558,19 @@ class InnerTaskPanel(wx.Panel):
         Publisher.sendMessage("Efield model changed")
 
     def OnGetEfieldPaths(
-        self, path_meshes, cortex_file, meshes_file, coil, ci, co, dIperdt_list, coil_set=False, head_model_json=None
+        self,
+        path_meshes,
+        cortex_file,
+        meshes_file,
+        coil,
+        ci,
+        co,
+        dIperdt_list,
+        coil_set=False,
+        head_model_json=None,
     ):
         self.path_meshes = path_meshes
         self.head_model_json = head_model_json
-        Publisher.sendMessage("Efield model changed")
         self.cortex_file = cortex_file
         self.meshes_file = meshes_file
         self.ci = ci
@@ -576,6 +578,7 @@ class InnerTaskPanel(wx.Panel):
         self.coil = coil
         self.coil_set = coil_set
         self.dIperdt_list = dIperdt_list
+        Publisher.sendMessage("Efield model changed")
 
     def OnGetMultilocusCoils(self, multilocus_coil_list):
         self.multilocus_coil = multilocus_coil_list
@@ -719,286 +722,19 @@ class InnerTaskPanel(wx.Panel):
             self.navigation.MarkEfieldParametersChanged()
             self.Send_dI_per_dt_to_report(dIperdt, self.ci, self.co)
 
-    def OnTargetingCsvPath(self, targeting_file):
-        self._targeting_csv_path = targeting_file
+    def OnLookupTablePath(self, targeting_file):
+        self.lookup_table_path = targeting_file
 
-    def OnCsvGridContext(self, coil_position):
-        try:
-            from pathlib import Path
-            path=getattr(self,"_targeting_csv_path",None)
-            if not path or not Path(path).is_file():
-                raise ValueError("Reload the head-model JSON with a readable targeting csv file")
-            if not self.coil_set or self.e_field_mesh is None:
-                raise ValueError("Load the cortex and multi-channel coil model first")
-            Publisher.sendMessage("CSV grid context ready", context={"csv_path":str(Path(path).resolve()),
-                "coil_position":dict(coil_position),"coil_model_path":self.coil,"coil_set":self.coil_set,
-                "_efield_mesh":self.e_field_mesh})
-        except (ValueError,AttributeError) as exc:
-            Publisher.sendMessage("Targeting Efield display status",message=str(exc))
+    def OnGetNumericalEfieldInterface(self, callback):
+        from invesalius.data.efield_interface import NumericalEfieldInterface
 
-    def OnApplyCsvSettings(self, request):
-        """Apply calibrated table currents to numerical modelling at a saved pose."""
-        previous_mode=bool(getattr(self.navigation,"targeting_efield_active",False))
-        mode_changed=False
-        try:
-            import hashlib
-            from pathlib import Path
-            if (request['_efield_mesh'] is not self.e_field_mesh or request['coil_model_path']!=self.coil or not self.coil_set):
-                raise ValueError("Model changed; reopen the CSV grid")
-            path=Path(getattr(self,'_targeting_csv_path','')).resolve()
-            if str(path)!=request['csv_path'] or hashlib.sha256(path.read_bytes()).hexdigest()!=request['table_sha256']:
-                raise ValueError("Head-model CSV changed; reopen the grid")
-            currents=np.asarray(request['currents_a_per_s'],dtype=float)
-            dt=float(self.input_dt.GetValue())
-            if currents.shape!=(5,) or not np.all(np.isfinite(currents)) or not np.isfinite(dt) or dt<=0:
-                raise ValueError("Finite model currents and positive dt (microseconds) are required")
-            delta=currents*dt*1e-6
-            if not np.all(np.isfinite(delta)):raise ValueError("Current/time values overflow")
-            pose=request['coil_position'];coords=list(pose['position'])+list(pose['orientation'])
-            rotation,position=Get_coil_position(coords)
-            _,orientation=imagedata_utils.convert_invesalius_to_world(position=coords[:3],orientation=coords[3:])
-            previous=getattr(self,'_reported_dIperdt',getattr(self,'dIperdt_list',None))
-            self.navigation.SetTargetingEfieldMode(True);mode_changed=True
-            with self.navigation.e_field_calculation_lock:
-                result=recalculate_voltage_field(currents.tolist(),self.navigation.neuronavigation_api,
-                    self.e_field_mesh.GetNumberOfPoints(),position,rotation,list(orientation),previous)
-                if not self.navigation.neuronavigation_api.set_dIperdt(dIperdt=currents.tolist()):
-                    raise ValueError("Efield service rejected CSV currents")
-                controls=[self.input_coil1,self.input_coil2,self.input_coil3,self.input_coil4,self.input_coil5]
-                for control,value in zip(controls,delta):control.ChangeValue(format(float(value),'.17g'))
-                self.input_coils=currents.tolist()
-                self.Send_dI_per_dt_to_report(currents.tolist(),self.ci,self.co)
-            Publisher.sendMessage("Clear targeting result options")
-            Publisher.sendMessage("Show targeting Efield result",efield_norms=result['norms'],efield_vectors=result['vectors'],
-                id_list=result['id_list'],label='CSV grid '+str(request['coordinates']))
-            Publisher.sendMessage("CSV experiment Efield ready",request=request,result=result,
-                provenance={"head_model_json":getattr(self,"head_model_json",None),
-                    "mesh_root":getattr(self,"path_meshes",None),"coil_model_path":self.coil})
-            message=f"CSV {request['coordinates']} at {request['intensity_v_per_m']:g} V/m applied to Efield tab; realistic-model field displayed at saved coil pose. No stimulation."
-        except (ValueError,TypeError,KeyError,RuntimeError,OSError,AttributeError) as exc:
-            if mode_changed:self.navigation.SetTargetingEfieldMode(previous_mode)
-            message="CSV settings not applied: "+str(exc)
-        Publisher.sendMessage("CSV Efield settings applied",request_id=request['request_id'],message=message)
-        Publisher.sendMessage("Targeting Efield display status",message=message)
-
-    def OnCalculateDirectionBasis(self, coil_position):
-        """Sample one saved pose for direction editing; do not change display mode."""
-        try:
-            if not self.coil_set:
-                raise ValueError("Select the multi-channel coil model first")
-            mesh=self.e_field_mesh
-            if mesh is None or mesh.GetNumberOfPoints()==0:
-                raise ValueError("Load the Efield cortex mesh first")
-            coords=list(coil_position["position"])+list(coil_position["orientation"])
-            rotation,position=Get_coil_position(coords)
-            _,orientation=imagedata_utils.convert_invesalius_to_world(position=coords[:3],orientation=coords[3:])
-            previous=getattr(self,"_reported_dIperdt",getattr(self,"dIperdt_list",None))
-            with self.navigation.e_field_calculation_lock:
-                try:
-                    fields=calculate_direction_basis(self.navigation.neuronavigation_api,mesh.GetNumberOfPoints(),
-                        position,orientation,rotation,previous)
-                finally:
-                    self.navigation.MarkEfieldParametersChanged()
-            ids=list(range(mesh.GetNumberOfPoints()))
-            entries=[{"coil_position":dict(coil_position),"coil_position_index":0,"channel_index":i,
-                      "position":list(position),"orientation":list(orientation),"T_rot":list(rotation),
-                      "label":f"{coil_position.get('label') or 'Coil pose'} / channel {i+1}",
-                      "roi_indices":ids,"efield":field} for i,field in enumerate(fields)]
-            basis={"efields":entries,"dIperdt":[1.]*5,"basis_didt_unit":"A/s",
-                   "coil_positions":[dict(coil_position)],"coil_model_path":self.coil,"coil_set":self.coil_set,
-                   "_efield_mesh":mesh,"_cortex_point_count":mesh.GetNumberOfPoints()}
-            Publisher.sendMessage("Efield direction basis ready", basis=basis)
-        except (ValueError,TypeError,KeyError,RuntimeError,AttributeError) as exc:
-            Publisher.sendMessage("Targeting Efield display status",message="Cannot calculate direction basis: "+str(exc))
-
-    def OnRequestEfieldsForTargeting(self, targeting_request):
-        target_region = targeting_request.get("target_region", {})
-        roi_ids = target_region.get("indices") or target_region.get("cell_ids") or []
-        try:
-            roi_ids = [int(value) for value in roi_ids]
-            avoidance = targeting_request.get("avoidance_region", {})
-            settings = targeting_request.get("optimizer", {})
-            method = settings.get("method", "least_squares")
-            targets, roi_ids, distances = prepare_optimizer_geometry(
-                targeting_request.get("target_points", []), self.e_field_mesh,
-                roi_ids, avoidance, settings, targeting_request.get("coil_positions", []))
-            if method in ("localization", "device_least_squares", "relative_max", "relative_wcog") or settings.get("compare", False):
-                target_region = dict(target_region, source=("whole_cortex_localization" if len(roi_ids)==self.e_field_mesh.GetNumberOfPoints() else "selected_roi_localization"), indices=roi_ids,
-                                     cell_ids=roi_ids, index_count=len(roi_ids), cell_count=len(roi_ids))
-        except (TypeError, ValueError) as exc:
-            Publisher.sendMessage("Targeting Efield display status", message=str(exc))
-            return
-        targeting_request = dict(
-            targeting_request, target_points=targets, coil_model_path=self.coil, basis_didt_unit="A/s",
-            coil_set=self.coil_set, _efield_mesh=self.e_field_mesh,
-            target_region=target_region, avoidance_region=avoidance,
-            _surface_distances=distances,
-            _cortex_point_count=self.e_field_mesh.GetNumberOfPoints(),
-            _mesh_points_mm=([list(self.e_field_mesh.GetPoint(i)) for i in range(self.e_field_mesh.GetNumberOfPoints())]
-                            if method in ("relative_max", "relative_wcog") else None),
-        )
-        self.navigation.SetTargetingEfieldMode(True)
-        with self.navigation.e_field_calculation_lock:
-            dIperdt = self.GetUnitdIPerdt()
-            self.navigation.neuronavigation_api.set_dIperdt(dIperdt=dIperdt)
-            self.navigation.MarkEfieldParametersChanged()
-            self.Send_dI_per_dt_to_report(dIperdt, self.ci, self.co)
-            coil_positions = targeting_request.get("coil_positions", [])
-            efields = []
-
-            for coil_position_index, coil_position in enumerate(coil_positions):
-                coords = list(coil_position["position"]) + list(coil_position["orientation"])
-                T_rot, cp = Get_coil_position(coords)
-                _position_world, orientation_world = imagedata_utils.convert_invesalius_to_world(
-                    position=coords[:3],
-                    orientation=coords[3:],
-                )
-                efield = self.navigation.neuronavigation_api.update_efield_vectorROI(
-                    position=cp,
-                    orientation=orientation_world,
-                    T_rot=T_rot,
-                    id_list=roi_ids,
-                )
-                try:
-                    channel_fields = extract_targeting_roi_fields(
-                        efield, roi_ids, self.e_field_mesh.GetNumberOfPoints(), len(dIperdt)
-                    )
-                except (TypeError, ValueError) as exc:
-                    Publisher.sendMessage("Targeting Efield display status", message=str(exc))
-                    return
-                for channel_index, channel_field in enumerate(channel_fields):
-                    efields.append(
-                        {
-                            "coil_position": coil_position,
-                            "coil_position_index": coil_position_index,
-                            "channel_index": channel_index,
-                            "label": f"{coil_position.get('label') or 'Coil position'} / channel {channel_index + 1}",
-                            "position": cp,
-                            "orientation": list(orientation_world),
-                            "T_rot": T_rot,
-                            "efield": channel_field,
-                            "roi_indices": list(roi_ids),
-                        }
-                    )
-
-        Publisher.sendMessage(
-            "Efields for targeting ready",
-            targeting_request=targeting_request,
-            efields=efields,
-            dIperdt=dIperdt,
-        )
-
-    def OnApplyLiveTargetingSolution(self, option):
-        """Update numerical Efield settings only, never device stimulation."""
-        try:
-            area = option["targeting_area"]
-            if (area.get("_efield_mesh") is not self.e_field_mesh or
-                    area.get("coil_model_path") != self.coil or area.get("coil_set") != self.coil_set):
-                raise ValueError("Coil or cortex mesh changed; prepare a new targeting request")
-            currents = live_targeting_currents(area, option["result"]["weights"])
-            dt_us = float(self.input_dt.GetValue())
-            if not np.isfinite(dt_us) or dt_us <= 0:
-                raise ValueError("Efield tab dt must be finite and positive (microseconds)")
-            delta_i = np.asarray(currents) * dt_us * 1e-6
-            if not np.all(np.isfinite(delta_i)):
-                raise ValueError("Invalid current/time values")
-            controls = [self.input_coil1, self.input_coil2, self.input_coil3, self.input_coil4, self.input_coil5]
-            with self.navigation.e_field_calculation_lock:
-                if not self.navigation.neuronavigation_api.set_dIperdt(dIperdt=currents):
-                    raise ValueError("Efield service rejected solution currents")
-                self.input_coils = list(currents)
-                for control, value in zip(controls, delta_i):
-                    control.ChangeValue(format(float(value), '.17g'))
-                self.Send_dI_per_dt_to_report(currents, self.ci, self.co)
-            Publisher.sendMessage("Return to live Efield")
-            Publisher.sendMessage("Targeting Efield display status", message="Selected solution and intensity applied to live Efield modelling; no stimulation")
-        except (ValueError, KeyError, TypeError, RuntimeError) as exc:
-            Publisher.sendMessage("Targeting Efield display status", message="Cannot apply live solution: " + str(exc))
+        callback(NumericalEfieldInterface(self))
 
     def OnReturnToLiveEfield(self):
-        self.navigation.SetTargetingEfieldMode(False)
-        Publisher.sendMessage("Targeting Efield display status", message="Live E-field navigation resumed")
-
-    def OnRecalculateTargetingEfield(self, option):
-        area = option["targeting_area"]
-        try:
-            if (area.get("_efield_mesh") is not self.e_field_mesh or
-                    area.get("coil_model_path") != self.coil or area.get("coil_set") != self.coil_set):
-                raise ValueError("Coil or cortex mesh changed; prepare a new targeting request")
-            previous_currents = getattr(self, "_reported_dIperdt", area["dIperdt"])
-            self.navigation.SetTargetingEfieldMode(True)
-            with self.navigation.e_field_calculation_lock:
-                result = recalculate_targeting_field(
-                    area, option["result"]["weights"], self.navigation.neuronavigation_api,
-                    self.e_field_mesh.GetNumberOfPoints(), previous_currents,
-                )
-        except (KeyError, TypeError, ValueError, RuntimeError) as exc:
-            Publisher.sendMessage("Targeting Efield display status", message=f"Direct recalculation failed: {exc}")
-            return
-        Publisher.sendMessage("Targeting Efield recalculated", option=option, direct_result=result)
-
-    def OnValidateVoltageSettings(self, request):
-        """Use only the loaded numerical model; never dispatch device commands."""
-        previous_mode = bool(getattr(self.navigation, "targeting_efield_active", False))
-        mode_changed = False
-        try:
-            from pathlib import Path
-            from invesalius.data import transformations as tr
-            from invesalius.data.surface_brush import SurfaceDistanceBrush
-            mesh = self.e_field_mesh
-            if mesh is None or mesh.GetNumberOfPoints() == 0 or not self.coil_set:
-                raise ValueError("Load the E-field cortex and five-coil model first")
-            model_name = Path(str(self.coil).replace("\\", "/")).stem.replace("-", "_")
-            if model_name != request["polarity_profile"]:
-                raise ValueError("Loaded coil model differs from the voltage settings")
-            radius = float(request["target_patch_radius_mm"])
-            if not np.isfinite(radius) or radius < 0:
-                raise ValueError("Target patch radius must be finite and nonnegative")
-            if len(request["currents_a_per_s"]) != 5:
-                raise ValueError("The current InVesalius numerical validation backend requires five coil channels; offline profiles may use other counts")
-            previous = getattr(self, "_reported_dIperdt", None)
-            if previous is None:
-                raise ValueError("Previous E-field model currents are unknown; set the E-field panel currents first")
-            target = request["target"]
-            mapped = map_targets_to_mesh([target], mesh, list(range(mesh.GetNumberOfPoints())))[0]
-            if mapped["point_index"] != target["point_index"]:
-                raise ValueError("Target mesh point changed; load the cortex/image used for the export")
-            if "mesh_point_position" in target and not np.allclose(mapped["mesh_point_position"], target["mesh_point_position"], rtol=0, atol=1e-3):
-                raise ValueError("Cortex vertex coordinates differ from the exported target")
-            world_target, _ = imagedata_utils.convert_invesalius_to_world(position=target["position"], orientation=target["orientation"])
-            if not np.allclose(world_target, target["world_position"], rtol=0, atol=1e-3):
-                raise ValueError("Loaded image/world coordinates differ from the target export")
-            pose = request["coil_position"]
-            rotation, position = Get_coil_position(list(pose["position"]) + list(pose["orientation"]))
-            world_position, world_orientation = imagedata_utils.convert_invesalius_to_world(position=pose["position"], orientation=pose["orientation"])
-            expected = tr.compose_matrix(angles=np.radians(pose["world_orientation"]))[:3, :3]
-            expected_rotation = np.concatenate([-expected[:, 1], expected[:, 0], np.cross(expected[:, 0], expected[:, 1])])
-            if not np.allclose(world_position, pose["world_position"], rtol=0, atol=1e-3) or not np.allclose(rotation, expected_rotation, rtol=0, atol=1e-6):
-                raise ValueError("Loaded image transforms do not match the exported coil pose")
-            surface_distances = SurfaceDistanceBrush(mesh).distances_from(mapped["point_index"])
-            patch = [point_id for point_id, distance in surface_distances.items() if distance <= radius]
-            self.navigation.SetTargetingEfieldMode(True)
-            mode_changed = True
-            with self.navigation.e_field_calculation_lock:
-                result = recalculate_voltage_field(request["currents_a_per_s"], self.navigation.neuronavigation_api,
-                    mesh.GetNumberOfPoints(), position, rotation, list(world_orientation), previous)
-            if request.get("export_full_field"):
-                result.update(capture_field_export_geometry(mesh))
-                result["model_metadata"] = {
-                    "head_model_json":getattr(self,"head_model_json",None),
-                    "mesh_root":getattr(self,"path_meshes",None),
-                    "cortex":getattr(self,"cortex_file",None),
-                    "boundary_meshes":list(getattr(self,"meshes_file",None) or []),
-                    "coil":self.coil,
-                    "conductivities_inside_s_per_m":np.asarray(getattr(self,"ci",None)).tolist(),
-                    "conductivities_outside_s_per_m":np.asarray(getattr(self,"co",None)).tolist()}
-            result["target_patch_ids"] = patch
-            result["surface_distances_mm"] = [surface_distances.get(i, float("inf")) for i in result["id_list"]]
-            Publisher.sendMessage("Voltage settings Efield recalculated", request=request, result=result)
-        except (KeyError, TypeError, ValueError, RuntimeError, IndexError) as exc:
-            if mode_changed:
-                self.navigation.SetTargetingEfieldMode(previous_mode)
-            Publisher.sendMessage("Voltage settings validation failed", request=request, message=str(exc))
+        self.navigation.SetEfieldDisplayHeld(False)
+        Publisher.sendMessage(
+            "Efield display status", message="Live E-field navigation resumed"
+        )
 
     def GetIds(self, dIs):
         self.SenddI(dIs)

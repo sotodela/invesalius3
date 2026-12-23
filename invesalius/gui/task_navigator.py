@@ -3397,8 +3397,15 @@ class MarkersPanel(wx.Panel, ColumnSorterMixin):
         # Rows can be sorted or absent while external editors change markers.
         # Match stable UUIDs rather than a row position or a renumbered ID.
         if deleted_marker_uuid:
-            idx = next((row for row in range(self.marker_list_ctrl.GetItemCount())
-                        if self.marker_list_ctrl.GetItem(row, const.UUID).GetText() == str(deleted_marker_uuid)), None)
+            idx = next(
+                (
+                    row
+                    for row in range(self.marker_list_ctrl.GetItemCount())
+                    if self.marker_list_ctrl.GetItem(row, const.UUID).GetText()
+                    == str(deleted_marker_uuid)
+                ),
+                None,
+            )
         else:
             idx = self.__find_marker_index(deleted_marker_id)
         if idx is not None:
@@ -3408,8 +3415,11 @@ class MarkersPanel(wx.Panel, ColumnSorterMixin):
 
         # A notification for an already-absent row still cleans stale sort data.
         if deleted_marker_uuid:
-            deleted_keys = [key for key, data in self.itemDataMap.items()
-                            if data[-1] == deleted_marker_uuid]
+            deleted_keys = [
+                key
+                for key, data in self.itemDataMap.items()
+                if data[-1] == deleted_marker_uuid
+            ]
             for key in deleted_keys:
                 self.itemDataMap.pop(key)
 
